@@ -1,0 +1,57 @@
+[package]
+name        = "router-nv"
+version     = "0.0.1"
+description = "HTTP path routing as a value: patterns parsed once into a radix tree, a match that answers parameter SPANS into the caller's own path string, a method set per route so a miss is 405-with-Allow rather than 404, conflicts refused at insert with both spellings named, trailing-slash and case as a policy the caller picks, and a reverse `path_for` so a link is built from the same table the request is matched against.  Interface only — every body is a todo()."
+license     = "Apache-2.0"
+
+# An INTERFACE release: every `pub fn` body is a `todo()`, so the
+# signatures and the effect rows are published and nothing is
+# implemented.  `novo pkg publish` recognises the shape and requires
+# both the draft stability and the 0.0.x version; the first
+# implementation is the 0.1.0 published over it.
+stability   = "draft"
+
+# `core`.  A path is a string the caller already holds and a match is
+# arithmetic over it: nothing is read, nothing is written, and no
+# parameter is copied out of the path until somebody asks for it.
+#
+# It carries `tests/embedded_probe.nv`, so the device claim is BUILT.
+# `routestep` is the half the claim covers — the segment scanner as
+# `@value` state, which is what a firmware HTTP server needs and what
+# `str.split` cannot give it, because `str.split` allocates.
+layer       = "core"
+
+category    = "web"
+
+tags        = ["router", "routing", "http", "radix-tree", "matchit", "path", "sans-io", "no-alloc", "embedded"]
+repository  = "https://github.com/novolang/router-nv"
+maintainers = ["novo-lang"]
+novo        = ">= 0.8.9"
+
+# A library: no `main`, so `novo pkg build` type-checks and
+# effect-checks every module under `src/` and writes no binary.
+
+[docs.pages]
+"README.md" = "A path matched without copying it, and a 405 that can say which verbs would have worked"
+
+[dependencies]
+# NONE, AND THE TWO A READER WOULD EXPECT ARE BOTH DELIBERATE.
+#
+# url-nv is not here.  Its `Span` is the same idea as `RouteSpan` and
+# its percent-decoder is the one a caller should use on a bound
+# parameter — but a router matches on the path as it ARRIVED, before
+# any decoding, because `%2F` is a slash that did not separate segments
+# and decoding first is how `/a%2F..%2Fb` reaches a route the path never
+# named.  So this package never decodes, `RoutePolicy.decode_params`
+# says so as a value, and the decode a caller does afterwards is
+# url-nv's `pct.decode` over a span this package answered.  Taking the
+# dependency would put a package in the request path that this one has
+# no call for, and would cost the device claim: the embedded probe
+# builds this package's core modules and everything they depend on.
+#
+# http-codec-nv is not here either.  A route table is matched against a
+# method and a path, and both arrive as strings; `H1Method` and
+# `H1Request` are the shapes on the wire and belong to the server that
+# parsed them.  Keeping this package ignorant of them is what lets the
+# standard library's `HttpRequest`, http-codec-nv's `H1Request` and a
+# device's own eight-line parser all feed the same table.

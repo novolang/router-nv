@@ -1,0 +1,331 @@
+// routepat.nv — a route pattern, the method set it answers for, and
+// the two policies a caller picks rather than argues about.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// A PATTERN IS PARSED ONCE AND MATCHED MANY TIMES.  `/users/:id/posts`
+// is three segments — a literal, a parameter and a literal — and the
+// segments are spans into the pattern string rather than copies of it.
+// That is the first half of the reason this package exists beside the
+// standard library's router: `http.server.match_pattern` calls
+// `str.split` on the pattern AND on the target for every route it
+// tries, so a request against a table of forty routes allocates eighty
+// lists before it dispatches.  A pattern parsed at insert allocates
+// nothing at match time.
+//
+// TRAILING SLASH AND CASE ARE VALUES, NOT ARGUMENTS.  `/users` and
+// `/users/` are different paths to RFC 3986 and the same resource to
+// most services; `/Users` is a different path and, on a case-insensitive
+// origin, the same file.  Every router has to choose, every choice is
+// wrong for somebody, and a router that chooses silently is one whose
+// behaviour a reader has to discover by experiment.  `RoutePolicy` is
+// the choice written down, `strict_policy()` and `web_policy()` are the
+// two answers worth having, and the policy travels with the tree so
+// that matching and link building cannot disagree about it.
+//
+// THE METHOD SET IS PART OF A ROUTE, and that is what lets a match
+// answer 405 rather than 404.  A path that some route matches, for a
+// method no route on it accepts, is a client that used the wrong verb
+// on the right URL — and RFC 9110 § 15.5.6 requires the `Allow` header
+// that says which verbs would have worked.  The standard library
+// approximates this with a `path_seen` flag and cannot produce the
+// header, because by then it has forgotten which methods it passed.
+
+// A byte range into a string the caller owns.
+//
+// Every parameter this package binds is one of these, and nothing is
+// copied out of the path until a caller asks for it with
+// `routematch.span_str`.  A handler that only compares a parameter, or
+// only parses it as an integer, never pays for a `Str` at all.
+//
+// `RouteSpan` rather than `Span`: url-nv already publishes `Span` and a
+// public type name is unique across the whole assembly.
+pub struct RouteSpan
+    // Byte offset of the first byte.
+    start: Int
+    // Length in bytes.  Zero is a real answer: a catch-all that matched
+    // nothing has `len == 0`, which is different from not matching.
+    len: Int
+
+// What a pattern segment is.
+//
+// Three kinds and no more.  matchit has exactly these; werkzeug adds
+// converters (`<int:id>`), which are a type system bolted onto a
+// string, and this package leaves that to the handler — `routematch`
+// answers a span and the caller parses it with whatever it already
+// trusts.
+pub enum RouteSegKind
+    // `users` — matched byte for byte, under the policy's case rule.
+    RouteSegLiteral
+    // `:id` — binds one whole segment, and never an empty one.
+    RouteSegParam
+    // `*rest` — binds the remainder of the path, slashes included, and
+    // may only be the last segment.
+    RouteSegCatchAll
+
+// One segment of a parsed pattern.
+//
+// `text` is the segment's name — the literal's bytes, or the
+// parameter's name without its sigil — as a span into the pattern
+// string, which is why a `RoutePattern` holds that string.
+pub struct RouteSegment
+    kind: RouteSegKind
+    text: RouteSpan
+
+// A parsed pattern: the source string, and the segments over it.
+pub struct RoutePattern
+    // The pattern exactly as it was written.  Kept because every
+    // diagnostic this package produces names a pattern, and a router
+    // that reports a pattern it normalised is one whose error messages
+    // do not appear in the caller's source.
+    source: Str
+    segments: [RouteSegment]
+
+// Why a pattern was refused.
+//
+// Every one of these is a mistake in the caller's own source, caught at
+// insert rather than at the first request that would have surprised
+// them.
+pub enum RoutePatternError
+    // The pattern does not begin with `/`.  A relative route pattern
+    // has no meaning: the target of an HTTP request is an absolute
+    // path.
+    RoutePatternNoLeadingSlash(at: Int)
+    // Two consecutive slashes, or a trailing one where the policy calls
+    // that an empty segment.  `//users` is not `/users`.
+    RoutePatternEmptySegment(at: Int)
+    // `:` or `*` with no name after it.  An anonymous parameter cannot
+    // be read back out, and `path_for` could not be given a value for
+    // it.
+    RoutePatternUnnamedParam(at: Int)
+    // Two parameters in one pattern with the same name.  The second
+    // would silently win, and a handler reading the first would get the
+    // wrong half of its own URL.
+    RoutePatternDuplicateParam(at: Int, name: Str)
+    // A catch-all that is not the last segment.  `*rest` consumes the
+    // remainder by definition, so anything after it is unreachable.
+    RoutePatternCatchAllNotLast(at: Int)
+    // A byte a path may not carry: a space, a control byte, `?` or `#`.
+    // The last two end the path in a request target, so a pattern
+    // containing one could never match.
+    RoutePatternBadByte(at: Int, byte: Int)
+
+// The standard `Error` implementation, so a refused pattern is reported
+// by anything that reports errors.
+impl Error for RoutePatternError
+    // The one-line report: what was wrong with the pattern, and the
+    // byte offset in it.  The offset is in the message rather than left
+    // to the caller because a pattern is one short string with no other
+    // landmark, and the caller who wrote it is looking at their own
+    // source.
+    fn message(self) -> Str
+        todo("router-nv.routepat.RoutePatternError.message")
+
+// What a trailing slash means.
+pub enum RouteTrailing
+    // `/users` and `/users/` are different paths, and a route
+    // registered for one does not answer the other.  RFC 3986's own
+    // reading, and the right default for an API.
+    RouteTrailingStrict
+    // The trailing slash is removed from the path before matching, so
+    // both spell the same route.  What most frameworks do.
+    RouteTrailingIgnore
+    // `/users/` matches `/users` but the match says so, and the caller
+    // is expected to answer 308 with the canonical spelling.  The
+    // honest form of `RouteTrailingIgnore`: one URL per resource, and
+    // a search engine that is told which one.
+    RouteTrailingRedirect
+
+// Whether a literal segment matches case-insensitively.
+pub enum RouteCase
+    // Byte for byte.  A path is case-sensitive per RFC 3986.
+    RouteCaseSensitive
+    // ASCII letters fold, and nothing else does.  ASCII and not Unicode
+    // deliberately: full case folding needs a table, would put a
+    // dependency on unicode-nv in the request path, and would make
+    // `/İ` and `/i` the same route on some machines — a URL whose
+    // meaning depends on a locale table is a security bug, not a
+    // convenience.
+    RouteCaseInsensitiveAscii
+
+// How a tree matches paths, chosen once and carried with it.
+pub struct RoutePolicy
+    trailing: RouteTrailing
+    case_rule: RouteCase
+    // Whether a bound parameter's percent-encoding is decoded before
+    // the caller sees it.  Off by default and the reason is a security
+    // one: `%2F` is a slash that did NOT separate segments, and a
+    // router that decoded it before matching would let `/a%2F..%2Fb`
+    // reach a route the path never named.  Decoding happens after the
+    // match, on the span, when the caller asks.
+    decode_params: Bool
+    // Whether a run of slashes collapses to one before matching.  Off
+    // by default, for the same reason: `//etc/passwd` and `/etc/passwd`
+    // are different paths and a static-file route should be able to
+    // tell them apart.
+    merge_slashes: Bool
+
+// The policy an API wants: every URL means exactly itself.
+//
+// Strict trailing slash, case-sensitive, no decoding, no merging.
+pub fn strict_policy() -> RoutePolicy []
+    todo("router-nv.routepat.strict_policy")
+
+// The policy a website wants: one canonical URL per page, and a
+// redirect for every other spelling of it.
+//
+// `RouteTrailingRedirect`, case-sensitive, no decoding, no merging.
+// Case stays sensitive even here: a site that answers `/About` and
+// `/about` with the same page has two URLs for one page, which is the
+// problem `RouteTrailingRedirect` exists to solve for slashes.
+pub fn web_policy() -> RoutePolicy []
+    todo("router-nv.routepat.web_policy")
+
+// Parse a pattern into its segments.
+//
+// ```novo
+// use routepat
+//
+// fn main() [io]
+//     match routepat.parse_pattern("/users/:id/posts")
+//         Ok(p)  => println(p.source)
+//         Err(_) => println("refused")
+// ```
+pub fn parse_pattern(pattern: Str) -> Result<RoutePattern, RoutePatternError> []
+    todo("router-nv.routepat.parse_pattern")
+
+// The parameter names a pattern binds, in the order they appear.
+//
+// What `routelink.path_for` needs to check its arguments against, and
+// what a caller generating documentation from a route table prints.
+pub fn pattern_params(p: RoutePattern) -> [Str] []
+    todo("router-nv.routepat.pattern_params")
+
+// Whether a pattern ends in a catch-all.
+pub fn pattern_has_catch_all(p: RoutePattern) -> Bool []
+    todo("router-nv.routepat.pattern_has_catch_all")
+
+// A segment's text, copied out of the pattern.
+pub fn segment_text(p: RoutePattern, index: Int) -> Str []
+    todo("router-nv.routepat.segment_text")
+
+// A pattern's canonical spelling under a policy.
+//
+// The string `RouteTrailingRedirect` sends a client to, and the string
+// two patterns are compared as when the tree asks whether they
+// conflict.  Under `RouteCaseInsensitiveAscii` the literals are
+// lowercased; under `RouteTrailingIgnore` a trailing slash is dropped.
+// The parameter NAMES are not part of it — `/users/:id` and
+// `/users/:key` match exactly the same paths, which is the conflict
+// `routetree.insert` refuses.
+pub fn canonical(p: RoutePattern, policy: RoutePolicy) -> Str []
+    todo("router-nv.routepat.canonical")
+
+// ── The method set ───────────────────────────────────────────────────
+
+// The nine methods RFC 9110 defines.
+//
+// An enum and not a string, because these nine are the ones a bitset
+// can hold and a comparison against them is an integer test rather than
+// a string comparison per route per request.  A method outside them —
+// WebDAV's `PROPFIND`, a private verb — goes in by name with
+// `with_method_name`, and costs what a string costs.
+pub enum RouteMethod
+    RouteGet
+    RouteHead
+    RoutePost
+    RoutePut
+    RouteDelete
+    RouteConnect
+    RouteOptions
+    RouteTrace
+    RoutePatch
+
+// The methods one route answers for.
+//
+// `bits` holds the nine above; `extra` holds the names that are not
+// among them.  Two fields rather than a list of strings so that the
+// common case — a route that answers GET and HEAD — is one integer and
+// one `and`.
+pub struct RouteMethodSet
+    bits: Int
+    extra: [Str]
+
+// A set with nothing in it.
+//
+// Useful as a starting point, and meaningful on its own: a route
+// registered with no methods matches no request, which is how a route
+// is disabled without removing it from the table.
+pub fn methods_none() -> RouteMethodSet []
+    todo("router-nv.routepat.methods_none")
+
+// A set of the named methods.
+pub fn methods_of(ms: [RouteMethod]) -> RouteMethodSet []
+    todo("router-nv.routepat.methods_of")
+
+// Every method: the wildcard the standard library spells `"*"`.
+pub fn methods_any() -> RouteMethodSet []
+    todo("router-nv.routepat.methods_any")
+
+// The set with one more method in it.
+pub fn with_method(s: RouteMethodSet, m: RouteMethod) -> RouteMethodSet []
+    todo("router-nv.routepat.with_method")
+
+// The set with one more method, named as a string.
+//
+// The name is compared case-sensitively and uppercase, because RFC 9110
+// § 9.1 says method names ARE case-sensitive and `get` is not `GET`.
+pub fn with_method_name(s: RouteMethodSet, name: Str) -> RouteMethodSet []
+    todo("router-nv.routepat.with_method_name")
+
+// Whether the set holds a method.
+pub fn has_method(s: RouteMethodSet, m: RouteMethod) -> Bool []
+    todo("router-nv.routepat.has_method")
+
+// Whether the set holds a method named as a string.
+//
+// HEAD IS NOT GET HERE.  A set holding `RouteGet` answers `false` for
+// `"HEAD"`, and that is deliberate: the HEAD-falls-back-to-GET rule is
+// RFC 9110 § 9.3.2 and belongs to the server that suppresses the body,
+// not to the table that says what was registered. `routematch` offers
+// it as a policy the caller turns on; a router that folded it in here
+// would make `allow_header` claim a HEAD route that a caller's own
+// table does not contain.
+pub fn has_method_name(s: RouteMethodSet, name: Str) -> Bool []
+    todo("router-nv.routepat.has_method_name")
+
+// The union of two sets.
+pub fn methods_union(a: RouteMethodSet, b: RouteMethodSet) -> RouteMethodSet []
+    todo("router-nv.routepat.methods_union")
+
+// Whether the set holds nothing.
+pub fn methods_empty(s: RouteMethodSet) -> Bool []
+    todo("router-nv.routepat.methods_empty")
+
+// The method names in the set, in RFC 9110's order, extras last.
+pub fn method_names(s: RouteMethodSet) -> [Str] []
+    todo("router-nv.routepat.method_names")
+
+// The value of an `Allow` header for this set.
+//
+// Comma and space separated, in `method_names`' order — the header RFC
+// 9110 § 15.5.6 REQUIRES on a 405 response, and the reason a method set
+// is part of a route rather than a thing the handler checks.
+//
+// ```novo
+// use routepat
+//
+// fn main() [io]
+//     let s = routepat.methods_of([RouteGet, RouteHead])
+//     println(routepat.allow_header(s))
+// ```
+pub fn allow_header(s: RouteMethodSet) -> Str []
+    todo("router-nv.routepat.allow_header")
+
+// The canonical uppercase name of a method.
+pub fn method_name(m: RouteMethod) -> Str []
+    todo("router-nv.routepat.method_name")
+
+// The method a name spells, or `None` for one outside the nine.
+pub fn method_named(name: Str) -> ?RouteMethod []
+    todo("router-nv.routepat.method_named")

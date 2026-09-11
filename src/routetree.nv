@@ -1,0 +1,219 @@
+// routetree.nv — the route table as a radix tree, and the conflicts it
+// refuses at insert.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// THE TREE IS A VALUE.  `insert` answers a new tree rather than
+// mutating one, so a table assembled at start-up is a value a server
+// hands to every worker, and two workers cannot see a half-built table.
+// That is not a style preference: `http.server.router` sorts its route
+// list at construction for exactly this reason, and the note in its
+// source says so.
+//
+// WHY A TREE RATHER THAN A SORTED LIST.  The standard library's router
+// scans a list of routes and tries each pattern in specificity order,
+// which is O(routes x segments) per request with two `str.split` calls
+// inside the loop.  A radix tree walks the path once: every route that
+// shares a prefix shares the walk, so a table of four hundred routes
+// costs what a table of four costs for the segments they have in
+// common.  matchit measures this at roughly an order of magnitude on a
+// realistic table, and the reason is not the constant factor — it is
+// that the tree never looks at a route whose prefix the path did not
+// take.
+//
+// CONFLICTS ARE REFUSED AT INSERT, WITH BOTH SPELLINGS NAMED.  This is
+// the design decision the package is built around, and it is the one
+// the standard library's router cannot make: a list-with-scores has no
+// moment at which two patterns meet, so `/users/:id` and `/users/:name`
+// both go in, one silently wins, and the handler for the other is dead
+// code nobody can see is dead.  In a tree they meet at the node they
+// share, and the insert that would have created the ambiguity fails
+// with both patterns in the message.  A route table is written once at
+// start-up; a refusal there is a stack trace at boot instead of a bug
+// report in a month.
+//
+// WHAT COUNTS AS A CONFLICT, exactly:
+//
+//   * the same canonical pattern twice — `/a/:x` and `/a/:y` are the
+//     same pattern, because parameter names are not part of what a
+//     pattern matches;
+//   * two catch-alls reachable at one node;
+//   * a catch-all and a parameter at one node — `/files/*rest` and
+//     `/files/:name` both match `/files/a`, and no ordering rule makes
+//     that unambiguous to a reader;
+//   * a parameter whose name differs from the one already bound at that
+//     position by another route — `/a/:id/b` and `/a/:key/c` would make
+//     `params` mean different things at the same depth, which is how a
+//     handler reads somebody else's parameter.
+//
+// WHAT IS NOT A CONFLICT: a literal beside a parameter.  `/users/me`
+// and `/users/:id` both match `/users/me`, the literal wins, and that
+// rule is stated rather than derived — it is what every router does,
+// it is what a reader expects, and it is the one case where a
+// precedence rule is clearer than a refusal.
+//
+// METHODS DO NOT PARTICIPATE.  `GET /a` and `POST /a` are one route
+// with two methods, not two routes; inserting the second merges the
+// method set.  That is what makes `allow_header` answerable, and it is
+// why a conflict is about PATHS and never about verbs.
+
+use routepat
+
+// A route table.
+//
+// Opaque on purpose: the node layout is where every future optimisation
+// lives — a prefix compressed into one node, a first-byte jump table, a
+// separate wildcard chain — and publishing it would make each of those
+// a breaking change.  What a caller may ask is below.
+pub struct RouteTree
+    // How many routes have been inserted.  Route ids are handed out by
+    // the caller, so this is a count and not a maximum.
+    route_count: Int
+    // How many nodes the tree holds.  Public because it is the number
+    // that says whether the prefix sharing is working: a table of forty
+    // routes over a REST API should be well under forty times its
+    // average depth, and a tree that is not is one whose patterns share
+    // no prefixes.
+    node_count: Int
+    // The deepest path from the root, in segments.  What bounds a match:
+    // a walk visits at most this many nodes.
+    depth: Int
+    // The policy every match and every `path_for` against this tree
+    // uses.  Carried here rather than passed per call so that matching
+    // and link building cannot disagree about what a trailing slash
+    // means.
+    policy: routepat.RoutePolicy
+
+// Why an insert was refused.
+pub enum RouteConflictKind
+    // The same canonical pattern is already in the tree.
+    RouteConflictDuplicate
+    // Two catch-alls would be reachable at one node.
+    RouteConflictCatchAll
+    // A catch-all and a parameter would both match at one node.
+    RouteConflictWildParam
+    // A parameter at this depth is already bound under another name by
+    // another route.
+    RouteConflictParamName
+    // The pattern itself does not parse.  `reason` carries
+    // `routepat`'s own refusal.
+    RouteConflictBadPattern
+
+// A refused insert, with both spellings and a path that shows why.
+pub struct RouteConflict
+    kind: RouteConflictKind
+    // The pattern already in the tree, exactly as it was written when
+    // it went in.
+    existing: Str
+    // The pattern being inserted, exactly as the caller wrote it.
+    incoming: Str
+    // Which segment they disagree at, counting from zero.
+    at_segment: Int
+    // A path both patterns would match.
+    //
+    // The field that makes the message useful rather than only correct.
+    // "These two conflict" is an assertion; "both of these match
+    // `/files/report.pdf`" is a demonstration, and a caller who
+    // disagrees with the refusal can paste it into a test.  Empty for
+    // `RouteConflictBadPattern`, which has no such path.
+    example: Str
+    // The pattern error, for `RouteConflictBadPattern`.
+    reason: ?routepat.RoutePatternError
+
+// The standard `Error` implementation, so a refused insert is reported
+// by anything that reports errors.
+impl Error for RouteConflict
+    // The one-line report: both patterns, the segment they meet at, and
+    // the path that reaches both.
+    fn message(self) -> Str
+        todo("router-nv.routetree.RouteConflict.message")
+
+// An empty tree under a policy.
+//
+// ```novo
+// use routepat
+// use routetree
+//
+// fn main() [io]
+//     let t = routetree.tree(routepat.strict_policy())
+//     println(string_of_int(routetree.route_count(t)))
+// ```
+pub fn tree(policy: routepat.RoutePolicy) -> RouteTree []
+    todo("router-nv.routetree.tree")
+
+// Insert a route, or refuse it.
+//
+// `id` is the caller's own name for the route — an index into their
+// handler table, a constant, whatever they dispatch on.  This package
+// never calls a handler and does not hold one: a route table that held
+// function values could not be a `core` value at all, because a handler
+// that does anything carries the effects of doing it and the table
+// would carry them too.  The standard library's `HttpRoute` holds
+// `fn(HttpRequest) -> HttpResponse [io, fs, net, mutate]`, which is
+// precisely why its router is `host` and this one is not.
+//
+// Inserting a pattern already present with a DIFFERENT method set
+// merges the two sets rather than refusing; inserting one whose method
+// set overlaps is still a merge, because a route is a path and the
+// methods are what it answers for.
+pub fn insert(t: RouteTree, pattern: Str, methods: routepat.RouteMethodSet,
+              id: Int) -> Result<RouteTree, RouteConflict> []
+    todo("router-nv.routetree.insert")
+
+// Insert an already-parsed pattern.
+//
+// The form a caller building a table from another table uses — an
+// OpenAPI document, a configuration file — where the pattern has
+// already been parsed once and parsing it again would be the only cost.
+pub fn insert_parsed(t: RouteTree, p: routepat.RoutePattern, methods: routepat.RouteMethodSet,
+                     id: Int) -> Result<RouteTree, RouteConflict> []
+    todo("router-nv.routetree.insert_parsed")
+
+// How many routes the tree holds.
+pub fn route_count(t: RouteTree) -> Int []
+    todo("router-nv.routetree.route_count")
+
+// How many nodes the tree holds.
+pub fn node_count(t: RouteTree) -> Int []
+    todo("router-nv.routetree.node_count")
+
+// The tree's policy.
+pub fn policy(t: RouteTree) -> routepat.RoutePolicy []
+    todo("router-nv.routetree.policy")
+
+// Every route id in the tree, in insertion order.
+pub fn route_ids(t: RouteTree) -> [Int] []
+    todo("router-nv.routetree.route_ids")
+
+// The pattern a route id was registered with, as written.
+pub fn pattern_of(t: RouteTree, id: Int) -> ?Str []
+    todo("router-nv.routetree.pattern_of")
+
+// The methods a route id answers for.
+pub fn methods_of(t: RouteTree, id: Int) -> routepat.RouteMethodSet []
+    todo("router-nv.routetree.methods_of")
+
+// The parsed pattern behind a route id.
+//
+// What `routelink.path_for` walks, and what a documentation generator
+// reads to list a route's parameters.
+pub fn parsed_of(t: RouteTree, id: Int) -> ?routepat.RoutePattern []
+    todo("router-nv.routetree.parsed_of")
+
+// The table as a reader sees it, one route per line, in walk order.
+//
+// A router you cannot print is a router you debug by guessing — the
+// standard library's `router_describe` makes the same argument, and
+// this is the same function over a tree.  The order is the order the
+// walk visits, so a reader can see which route a path will reach
+// without running one.
+pub fn describe(t: RouteTree) -> Str []
+    todo("router-nv.routetree.describe")
+
+// Whether a pattern could be inserted without a conflict.
+//
+// The question `insert` answers destructively.  Worth having on its own
+// for a tool that checks a configuration file before applying it, and
+// for a test that asserts two patterns DO conflict.
+pub fn would_conflict(t: RouteTree, pattern: Str) -> ?RouteConflict []
+    todo("router-nv.routetree.would_conflict")

@@ -1,0 +1,101 @@
+// embedded_probe.nv — this package's device claim, as a program that
+// either builds for a Cortex-M or does not.
+//
+// It is not a test.  `scripts/shard_audit.sh`'s `core-embedded` row
+// copies it and the modules it names into a package of its own and runs
+//
+//   novo build --target=nrf52-qemu src/probe.nv
+//
+// which produces a real Cortex-M4 ELF or fails.
+//
+// WHAT THE CLAIM COVERS.  `routestep`, and nothing else.  A firmware
+// HTTP server — a sensor that answers `/metrics`, a valve that answers
+// `PUT /state` — has six routes and four kilobytes of RAM, and the one
+// thing it cannot afford is the list of strings `str.split(path, "/")`
+// allocates per route per request.  What it can afford is four integers
+// in its own stack frame, fed the path a byte at a time as the bytes
+// arrive off the socket, which is exactly `RouteScan`.  That is the
+// claim, and this probe is it.
+//
+// `routepat`, `routetree`, `routematch` and `routelink` are NOT in the
+// probe and are not claimed.  A parsed pattern holds a list of segments,
+// a tree holds nodes, a match holds a list of bindings, and a built path
+// is a new string — every one of them allocates, by construction and not
+// by accident, and a device that needs them needs a heap.  Leaving them
+// out is the honest form of the claim: the half that fits is claimed,
+// and the README says which half.
+//
+// WHAT THE TIER ACTUALLY CHECKS AT 0.0.1 is narrower than it will be,
+// and saying so is more useful than pretending otherwise: every body
+// under `src/` is a `todo()`, so what links today is the SIGNATURES and
+// the types — an `Int` in and out, and a `@value` struct of four `Int`s
+// passed and returned whole.  There is no walk in the binary yet, so
+// this probe does not prove the scan is allocation-free; it proves that
+// nothing in the shape of the surface needs an allocator or a host.
+// Keeping it green once the bodies land is a named cost of the
+// implementation step.
+
+use routestep
+
+// Every answer this probe checks, folded into one number so a single
+// comparison decides the run.  A firmware image has one line of output;
+// making it depend on all of them is what stops a passing run from
+// meaning "the first call linked".
+@tier(rt)
+fn score() -> Int
+    var n = 0
+    // The delimiter, as the integer a device compares against.
+    let slash = routestep.delimiter()
+    if slash == 47
+        n = n + 1
+    // The scan as a value: built in this frame, fed, and read back.
+    // This is the shape a request handler has, and the one that has to
+    // work with no heap.
+    let s0 = routestep.scan()
+    if routestep.scan_segments(s0) == 0
+        n = n + 1
+    let s1 = routestep.scan_byte(s0, slash)
+    if routestep.scan_absolute(s1)
+        n = n + 1
+    let s2 = routestep.scan_byte(s1, 97)
+    let s3 = routestep.scan_byte(s2, slash)
+    if routestep.scan_boundary(s3)
+        n = n + 1
+    if routestep.scan_segments(s3) == 1
+        n = n + 1
+    if routestep.scan_segment_start(s3) == 1
+        n = n + 1
+    // The catch-all's shape: stop segmenting, keep counting bytes.
+    let s4 = routestep.scan_take_rest(s3)
+    if routestep.scan_taking_rest(s4)
+        n = n + 1
+    // The end of the path, which is where the trailing-slash fact
+    // settles.
+    let s5 = routestep.scan_end(s3)
+    if routestep.scan_trailing_delimiter(s5)
+        n = n + 1
+    // The comparison arithmetic, which is the rest of a match.
+    if routestep.fold_ascii(65) == 97
+        n = n + 1
+    if routestep.byte_matches(65, 97, true)
+        n = n + 1
+    if routestep.byte_in_path(63) == false
+        n = n + 1
+    if routestep.byte_is_escape(37)
+        n = n + 1
+    n
+
+@tier(rt)
+fn main() [hw, time]
+    bsp.board.init()
+    // 12 is the number of checks in `score` on the path a linked build
+    // takes.  The count is printed on a failure rather than only
+    // compared, so a device that disagrees with the host says HOW MANY
+    // it lost and a bisect has somewhere to start.
+    let n = score()
+    if n == 12
+        hal.uart.write("PASS: router-embedded\n")
+    else
+        hal.uart.write("FAIL: router-embedded\n")
+    loop
+        core.rt.sleep_ms(1000)

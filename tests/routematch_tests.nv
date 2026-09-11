@@ -1,0 +1,287 @@
+// routematch_tests.nv — matching a path, and building one back.
+//
+// RED ON PURPOSE: every body under `src/` is a `todo()`.
+//
+// THE MATCH CASES ARE matchit's, AND THE LINK CASES ARE werkzeug's.
+// matchit's suite is where the precedence rules and the catch-all
+// boundaries come from; werkzeug's `url_for` suite is where the refusals
+// come from, because Flask has had every one of these reported as a bug
+// at least once.
+//
+// The four assertions this suite exists for, above everything else:
+// a 405 carries an `Allow` that names the verbs that WOULD have worked;
+// a parameter is a span and not a copy; a percent-encoded slash does not
+// become a separator; and a value with a slash in it is refused by
+// `path_for` rather than silently building a path its own route cannot
+// match.
+
+use std.test
+use std.list
+use routepat
+use routetree
+use routelink
+use routematch
+
+fn api() -> routetree.RouteTree
+    routetree.tree(routepat.strict_policy())
+
+fn with_route(t: routetree.RouteTree, pattern: Str, ms: routepat.RouteMethodSet,
+              id: Int) -> routetree.RouteTree
+    match routetree.insert(t, pattern, ms, id)
+        Ok(next) => next
+        Err(_)   => t
+
+fn rest_api() -> routetree.RouteTree
+    var t = api()
+    t = with_route(t, "/users", routepat.methods_of([RouteGet, RoutePost]), 1)
+    t = with_route(t, "/users/me", routepat.methods_of([RouteGet]), 2)
+    t = with_route(t, "/users/:id", routepat.methods_of([RouteGet, RouteDelete]), 3)
+    t = with_route(t, "/files/*rest", routepat.methods_of([RouteGet]), 4)
+    t
+
+@test
+fn test_a_path_reaches_the_route_its_pattern_names() [io]
+    let t = rest_api()
+
+    test.case("a literal path reaches its literal route")
+    match routematch.match_path(t, "/users", "GET")
+        RouteFound(m) => test.assert(m.id == 1)
+        _             => test.assert(false)
+
+    test.case("a literal beats a parameter at the same position — the stated precedence rule")
+    match routematch.match_path(t, "/users/me", "GET")
+        RouteFound(m) => test.assert(m.id == 2)
+        _             => test.assert(false)
+
+    test.case("and anything else at that position takes the parameter")
+    match routematch.match_path(t, "/users/7", "GET")
+        RouteFound(m) => test.assert(m.id == 3)
+        _             => test.assert(false)
+
+    test.case("a path no route covers is a miss, not a wrong answer")
+    match routematch.match_path(t, "/nothing", "GET")
+        RouteMiss => test.assert(true)
+        _         => test.assert(false)
+
+    test.case("the cheap question skips the method entirely")
+    test.assert(routematch.match_id(t, "/users/7") == Some(3))
+    test.assert(routematch.match_id(t, "/nothing") == None)
+
+@test
+fn test_a_bound_parameter_is_a_span_and_nothing_is_copied() [io]
+    let t = rest_api()
+    let path = "/users/4217"
+
+    test.case("the parameter's span points into the caller's own path string")
+    match routematch.match_path(t, path, "GET")
+        RouteFound(m) =>
+            test.assert(list.len(m.params) == 1)
+            match routematch.param(m, "id")
+                Some(sp) =>
+                    test.assert(sp.start == 7)
+                    test.assert(sp.len == 4)
+                None     => test.assert(false)
+            test.assert(routematch.param_str(path, m, "id") == Some("4217"))
+            test.assert(routematch.param_str(path, m, "nosuch") == None)
+        _             => test.assert(false)
+
+    test.case("a catch-all takes the remainder, slashes included, as its own span")
+    let deep = "/files/a/b/c.txt"
+    match routematch.match_path(t, deep, "GET")
+        RouteFound(m) =>
+            test.assert(m.id == 4)
+            test.assert(routematch.span_str(deep, m.tail) == "a/b/c.txt")
+        _             => test.assert(false)
+
+    test.case("a catch-all that matched nothing still matched — an empty span is an answer")
+    match routematch.match_path(t, "/files/", "GET")
+        RouteFound(m) =>
+            test.assert(routematch.span_empty(m.tail))
+            test.assert(m.id == 4)
+        _             => test.assert(false)
+
+@test
+fn test_a_percent_encoded_slash_is_not_a_separator() [io]
+    // The security case.  `%2F` is a slash that did NOT separate
+    // segments, and a router that decoded before matching would hand a
+    // handler `a/../b` out of a path that never contained a separator.
+    let t = rest_api()
+    let path = "/users/a%2F..%2Fb"
+
+    test.case("the path is one segment, so it takes the parameter route")
+    match routematch.match_path(t, path, "GET")
+        RouteFound(m) =>
+            test.assert(m.id == 3)
+            test.assert(routematch.param_str(path, m, "id") == Some("a%2F..%2Fb"))
+        _             => test.assert(false)
+
+    test.case("and the default policy says so as a value rather than as an accident")
+    test.assert(routepat.strict_policy().decode_params == false)
+
+@test
+fn test_a_405_names_the_verbs_that_would_have_worked() [io]
+    // RFC 9110 § 15.5.6 makes `Allow` mandatory on a 405, and this is
+    // the reason the method set is part of a route.
+    let t = rest_api()
+
+    test.case("the wrong verb on the right URL is 405, not 404")
+    match routematch.match_path(t, "/users", "DELETE")
+        RouteMethodMiss(m, allow) =>
+            test.assert(m.id == 1)
+            test.assert(allow == "GET, POST")
+        _                         => test.assert(false)
+
+    test.case("and the status an outcome implies is one number per variant")
+    test.assert(routematch.status_of(RouteMiss) == 404)
+
+    test.case("the header is readable off any outcome, which is what an OPTIONS handler sends")
+    test.assert(routematch.allow_of(t, routematch.match_path(t, "/users", "GET"))
+                == "GET, POST")
+
+    test.case("HEAD is a miss on a GET-only table, because the table says so")
+    match routematch.match_path(t, "/users/me", "HEAD")
+        RouteMethodMiss(_, allow) => test.assert(allow == "GET")
+        _                         => test.assert(false)
+
+    test.case("the server's own fallback rule is a different call, and it dispatches")
+    match routematch.match_path_head_as_get(t, "/users/me", "HEAD")
+        RouteFound(m) => test.assert(m.id == 2)
+        _             => test.assert(false)
+
+@test
+fn test_the_trailing_slash_policy_is_the_one_the_tree_was_built_with() [io]
+    test.case("strict: `/users/` is not `/users`")
+    match routematch.match_path(rest_api(), "/users/", "GET")
+        RouteMiss => test.assert(true)
+        _         => test.assert(false)
+
+    test.case("a site redirects to the canonical spelling with 308, which keeps the method")
+    var site = routetree.tree(routepat.web_policy())
+    site = with_route(site, "/about", routepat.methods_of([RouteGet]), 1)
+    match routematch.match_path(site, "/about/", "GET")
+        RouteRedirect(to, status) =>
+            test.assert(to == "/about")
+            test.assert(status == 308)
+        _                         => test.assert(false)
+
+    test.case("and the canonical spelling is answerable without a tree")
+    let pol = routepat.web_policy()
+    test.assert(routematch.canonical_path("/about/", pol) == "/about")
+    test.assert(routematch.is_canonical_path("/about", pol))
+    test.assert(routematch.is_canonical_path("/about/", pol) == false)
+
+@test
+fn test_a_link_is_built_from_the_table_the_request_is_matched_against() [io]
+    let t = rest_api()
+
+    test.case("path_for fills the pattern's parameters")
+    match routelink.path_for(t, 3, [RouteArg { name: "id", value: "7" }])
+        Ok(p)  => test.assert(p == "/users/7")
+        Err(_) => test.assert(false)
+
+    test.case("a route with no parameters needs no arguments")
+    match routelink.path_for(t, 1, [])
+        Ok(p)  => test.assert(p == "/users")
+        Err(_) => test.assert(false)
+
+    test.case("and the arity is answerable before the call")
+    test.assert(routelink.arity(t, 3) == Some(1))
+    test.assert(routelink.arity(t, 99) == None)
+
+    test.case("an argument list is readable by name, which is what a caller checks its own inputs with")
+    let args = [RouteArg { name: "id", value: "7" }]
+    test.assert(routelink.arg(args, "id") == Some("7"))
+    test.assert(routelink.arg(args, "nosuch") == None)
+
+    test.case("a pattern with no table behind it builds a path too — what a doc generator needs")
+    match routepat.parse_pattern("/users/:id")
+        Ok(p)  =>
+            match routelink.path_for_pattern(p, args)
+                Ok(built) => test.assert(built == "/users/7")
+                Err(_)    => test.assert(false)
+        Err(_) => test.assert(false)
+
+    test.case("and the allocation-free form appends into a buffer the caller owns")
+    var dst = bytes.cursor_be(bytes.zeros(32))
+    match routelink.path_for_into(t, 3, args, dst)
+        Ok(n)  => test.assert(n == 9)
+        Err(_) => test.assert(false)
+
+@test
+fn test_every_link_refusal_is_a_path_that_would_have_matched_the_wrong_route() [io]
+    let t = rest_api()
+
+    test.case("a missing value cannot be guessed")
+    match routelink.path_for(t, 3, [])
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                RouteLinkMissingArg(n) => test.assert(n == "id")
+                _                      => test.assert(false)
+
+    test.case("an extra value is almost always a misspelled one")
+    match routelink.path_for(t, 3, [RouteArg { name: "identifier", value: "7" }])
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                RouteLinkUnknownArg(n) => test.assert(n == "identifier")
+                RouteLinkMissingArg(n) => test.assert(n == "id")
+                _                      => test.assert(false)
+
+    test.case("a slash in a value builds a path the pattern can never match")
+    match routelink.path_for(t, 3, [RouteArg { name: "id", value: "a/b" }])
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                RouteLinkSegmentInValue(n, v) =>
+                    test.assert(n == "id")
+                    test.assert(v == "a/b")
+                _                             => test.assert(false)
+
+    test.case("an empty value is not a segment — a parameter never matches one")
+    match routelink.path_for(t, 3, [RouteArg { name: "id", value: "" }])
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                RouteLinkEmptyValue(n) => test.assert(n == "id")
+                _                      => test.assert(false)
+
+    test.case("a `?` in a value would end the path and turn the rest into a query")
+    match routelink.path_for(t, 3, [RouteArg { name: "id", value: "7?x=1" }])
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                RouteLinkBadByte(_, b) => test.assert(b == 63)
+                _                      => test.assert(false)
+
+    test.case("an id nothing registered is refused rather than guessed at")
+    match routelink.path_for(t, 99, [])
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                RouteLinkNoSuchRoute(id) => test.assert(id == 99)
+                _                        => test.assert(false)
+
+    test.case("the value rules are askable where the value is produced")
+    test.assert(routelink.value_ok("7"))
+    test.assert(routelink.value_ok("a/b") == false)
+    test.assert(routelink.value_ok("") == false)
+
+    test.case("and a catch-all's tail plays by the looser rules, which is why it is separate")
+    test.assert(routelink.tail_ok("a/b/c.txt"))
+    test.assert(routelink.tail_ok(""))
+    test.assert(routelink.tail_ok("a?b") == false)
+
+@test
+fn test_a_catch_all_link_takes_its_remainder_as_its_own_argument() [io]
+    let t = rest_api()
+
+    test.case("the tail goes in separately, because it may hold slashes and a RouteArg may not")
+    match routelink.path_for_with_tail(t, 4, [], "a/b/c.txt")
+        Ok(p)  => test.assert(p == "/files/a/b/c.txt")
+        Err(_) => test.assert(false)
+
+    test.case("and an empty tail is a real answer")
+    match routelink.path_for_with_tail(t, 4, [], "")
+        Ok(p)  => test.assert(p == "/files/")
+        Err(_) => test.assert(false)

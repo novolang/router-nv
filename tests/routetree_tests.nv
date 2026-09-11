@@ -1,0 +1,188 @@
+// routetree_tests.nv — insertion, and the conflicts it refuses.
+//
+// RED ON PURPOSE: every body under `src/` is a `todo()`.
+//
+// THE CONFLICT CASES ARE matchit's OWN.  Its `insert_conflict` suite
+// registers exactly these pairs and expects exactly these refusals, and
+// the reason to port them rather than invent cases is that each pair is
+// one somebody wrote in earnest: `/users/:id` beside `/users/:name` is
+// two people adding a route to one file, and `/files/*rest` beside
+// `/files/:name` is a static route growing a special case.
+//
+// The pair that is NOT a conflict is in the suite too, because leaving
+// it out would let an implementation pass by refusing everything.
+
+use std.test
+use routepat
+use routetree
+
+fn empty() -> routetree.RouteTree
+    routetree.tree(routepat.strict_policy())
+
+fn one(pattern: Str, id: Int) -> routetree.RouteTree
+    match routetree.insert(empty(), pattern, routepat.methods_any(), id)
+        Ok(t)  => t
+        Err(_) => empty()
+
+@test
+fn test_a_table_is_built_by_inserting_and_the_tree_shares_its_prefixes() [io]
+    test.case("an empty tree holds nothing")
+    let t0 = empty()
+    test.assert(routetree.route_count(t0) == 0)
+
+    test.case("one insert is one route")
+    match routetree.insert(t0, "/users", routepat.methods_of([RouteGet]), 1)
+        Ok(t)  => test.assert(routetree.route_count(t) == 1)
+        Err(_) => test.assert(false)
+
+    test.case("routes that share a prefix share their nodes — that is the whole point of a tree")
+    var t = empty()
+    match routetree.insert(t, "/users/:id/posts", routepat.methods_any(), 1)
+        Ok(a)  =>
+            match routetree.insert(a, "/users/:id/comments", routepat.methods_any(), 2)
+                Ok(b)  =>
+                    test.assert(routetree.route_count(b) == 2)
+                    // Five segments across two routes, three of them
+                    // shared: a list of routes would hold six.
+                    test.assert(routetree.node_count(b) < 6)
+                Err(_) => test.assert(false)
+        Err(_) => test.assert(false)
+
+    test.case("a route remembers the pattern as it was written, so a log line can name it")
+    let u = one("/users/:id", 7)
+    test.assert(routetree.pattern_of(u, 7) == Some("/users/:id"))
+    test.assert(routetree.pattern_of(u, 99) == None)
+
+    test.case("and the methods it answers for")
+    match routetree.insert(empty(), "/x", routepat.methods_of([RoutePost]), 3)
+        Ok(t)  => test.assert(routepat.has_method(routetree.methods_of(t, 3), RoutePost))
+        Err(_) => test.assert(false)
+
+@test
+fn test_one_path_and_two_methods_is_one_route_not_two() [io]
+    // The fact that makes `allow_header` answerable: a conflict is
+    // about paths, never about verbs.
+    test.case("inserting the same path with another method merges the sets")
+    match routetree.insert(empty(), "/items", routepat.methods_of([RouteGet]), 1)
+        Ok(a)  =>
+            match routetree.insert(a, "/items", routepat.methods_of([RoutePost]), 1)
+                Ok(b)  =>
+                    let m = routetree.methods_of(b, 1)
+                    test.assert(routepat.has_method(m, RouteGet))
+                    test.assert(routepat.has_method(m, RoutePost))
+                    test.assert(routepat.allow_header(m) == "GET, POST")
+                Err(_) => test.assert(false)
+        Err(_) => test.assert(false)
+
+@test
+fn test_the_conflicts_are_refused_at_insert_with_both_spellings_named() [io]
+    test.case("the same canonical pattern twice — parameter names are not part of identity")
+    let a = one("/users/:id", 1)
+    match routetree.insert(a, "/users/:name", routepat.methods_any(), 2)
+        Ok(_)  => test.assert(false)
+        Err(c) =>
+            match c.kind
+                RouteConflictDuplicate => test.assert(true)
+                _                      => test.assert(false)
+            test.assert(c.existing == "/users/:id")
+            test.assert(c.incoming == "/users/:name")
+
+    test.case("a refusal shows a path that reaches both, so a caller who disagrees has a test")
+    match routetree.insert(one("/files/*rest", 1), "/files/:name",
+                           routepat.methods_any(), 2)
+        Ok(_)  => test.assert(false)
+        Err(c) =>
+            match c.kind
+                RouteConflictWildParam => test.assert(true)
+                _                      => test.assert(false)
+            test.assert(c.example != "")
+
+    test.case("two catch-alls at one node")
+    match routetree.insert(one("/static/*path", 1), "/static/*rest",
+                           routepat.methods_any(), 2)
+        Ok(_)  => test.assert(false)
+        Err(c) =>
+            match c.kind
+                RouteConflictCatchAll  => test.assert(true)
+                RouteConflictDuplicate => test.assert(true)
+                _                      => test.assert(false)
+
+    test.case("one depth, two parameter names: a handler would read somebody else's parameter")
+    match routetree.insert(one("/a/:id/b", 1), "/a/:key/c",
+                           routepat.methods_any(), 2)
+        Ok(_)  => test.assert(false)
+        Err(c) =>
+            match c.kind
+                RouteConflictParamName => test.assert(true)
+                _                      => test.assert(false)
+            test.assert(c.at_segment == 1)
+
+    test.case("a pattern that does not parse is refused as itself, with the reason carried")
+    match routetree.insert(empty(), "users/:id", routepat.methods_any(), 1)
+        Ok(_)  => test.assert(false)
+        Err(c) =>
+            match c.kind
+                RouteConflictBadPattern => test.assert(true)
+                _                       => test.assert(false)
+            test.assert(c.reason != None)
+            test.assert(c.example == "")
+
+@test
+fn test_a_literal_beside_a_parameter_is_the_one_case_that_is_not_a_conflict() [io]
+    // Every router resolves this by precedence and every reader expects
+    // it, which is the one place a stated rule beats a refusal.
+    test.case("`/users/me` and `/users/:id` coexist")
+    match routetree.insert(one("/users/:id", 1), "/users/me",
+                           routepat.methods_any(), 2)
+        Ok(t)  => test.assert(routetree.route_count(t) == 2)
+        Err(_) => test.assert(false)
+
+    test.case("and the order they were inserted in does not change that")
+    match routetree.insert(one("/users/me", 1), "/users/:id",
+                           routepat.methods_any(), 2)
+        Ok(t)  => test.assert(routetree.route_count(t) == 2)
+        Err(_) => test.assert(false)
+
+@test
+fn test_a_conflict_can_be_asked_about_without_being_caused() [io]
+    test.case("a pattern that would go in cleanly answers None")
+    match routetree.would_conflict(one("/a", 1), "/b")
+        None    => test.assert(true)
+        Some(_) => test.assert(false)
+
+    test.case("and one that would not answers the refusal it would have produced")
+    match routetree.would_conflict(one("/users/:id", 1), "/users/:name")
+        None    => test.assert(false)
+        Some(c) => test.assert(c.incoming == "/users/:name")
+
+@test
+fn test_a_table_can_be_printed_in_the_order_a_path_will_walk_it() [io]
+    // A router you cannot print is a router you debug by guessing.
+    test.case("describe names every route")
+    var t = empty()
+    match routetree.insert(t, "/healthz", routepat.methods_of([RouteGet]), 1)
+        Ok(a)  =>
+            let text = routetree.describe(a)
+            test.assert(text != "")
+        Err(_) => test.assert(false)
+
+    test.case("and the ids come back in insertion order")
+    test.assert(routetree.route_ids(one("/a", 4)) == [4])
+
+@test
+fn test_a_pattern_parsed_once_need_not_be_parsed_again() [io]
+    // The form a caller building a table from another table uses — an
+    // OpenAPI document, a configuration file — where the pattern has
+    // already been parsed and parsing it again would be the only cost.
+    test.case("an already-parsed pattern goes in as itself")
+    match routepat.parse_pattern("/users/:id")
+        Ok(p)  =>
+            match routetree.insert_parsed(empty(), p, routepat.methods_any(), 5)
+                Ok(t)  =>
+                    test.assert(routetree.route_count(t) == 1)
+                    test.case("and comes back out parsed, for a caller listing its parameters")
+                    match routetree.parsed_of(t, 5)
+                        Some(back) => test.assert(routepat.pattern_params(back) == ["id"])
+                        None       => test.assert(false)
+                Err(_) => test.assert(false)
+        Err(_) => test.assert(false)
