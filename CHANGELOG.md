@@ -5,6 +5,10 @@ All notable changes to router-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.0.2 — 2026-09-15
+
+README rewritten to the package README style guide (docs/writing-a-readme.md); no change to the interface.
+
 ## 0.0.1 — 2026-09-11
 
 The **interface**: every signature and every effect row, and no bodies.
@@ -44,3 +48,27 @@ The **interface**: every signature and every effect row, and no bodies.
   modules allocate by construction and are not claimed.
 - **No dependencies.** url-nv and http-codec-nv are both absent on
   purpose; the README says why for each.
+
+### Design notes
+
+Public type names are unique across a whole assembly, dependencies
+included, so every type and every variant here is prefixed.
+`RouteSpan` because url-nv publishes `Span`; `RouteMatch`,
+`RouteParam`, `RouteTree` and `RouteMethod` because the standard
+library publishes `HttpRouteMatch`, `HttpParam`, `HttpRouter` and
+`HttpRequest` and http-codec-nv publishes `H1Method`; `RouteScan`
+because `Cursor` is a standard library type. The modules are prefixed
+because `path` is a standard library module, `match` is a keyword, and
+`router` and `route` are names a future package will want.
+
+Adopting this in `compiler/stdlib/http_server.nv` would make
+`http.server.router` a `RouteTree` beside the handler list: `route`
+inserts into the tree and pushes the handler, dispatch matches once and
+indexes, and `HttpParam` is filled from the spans when a handler is
+called rather than for every route tried. `http_server_route_score`,
+`http_server_sort_routes`, `http_server_match_pattern` and
+`http_server_pick_route` all go, and
+`http_server_method_not_allowed` gains the `Allow` header it cannot
+produce today. `url_to_fs_path` does not move: it is a security
+primitive about a filesystem, and this package knows nothing about
+filesystems.

@@ -1,299 +1,351 @@
 # router-nv
 
-**Status: NOT IMPLEMENTED — interface only.**
+An HTTP server decides which handler answers a request by matching the
+request's path against a set of **patterns**. That is routing. This
+package is the matching, on its own: a table of patterns built once, a
+path matched against it without copying anything out of the path, and a
+link built back from the same table. It is a port of
+[matchit](https://github.com/ibraheemdev/matchit) and of
+[Werkzeug](https://werkzeug.palletsprojects.com/)'s reverse routing.
+[openapi-nv](https://novo-lang.org/packages/openapi-nv) derives an API
+description from a table built here.
 
-Every public function below is published with its signature and its
-effect row, and every body is `todo()`. Installing this package works;
-calling it panics with `not implemented`.
+**Status: NOT IMPLEMENTED — interface only.** Every function is
+declared with its full signature, but every body is a `todo()` that
+panics when called. The package is published so its design can be
+reviewed and depended on before it is implemented. Version 0.1.0 will
+be the first working release.
 
-## What this is
+## What routing is
 
-HTTP path routing, sans-IO: a table of patterns built once, a path
-matched against it without copying anything out of the path, and a link
-built back from the same table.
+A **path** is the part of a request target before any `?`, such as
+`/users/42/posts`. It is a sequence of **segments** separated by `/`.
+RFC 3986 section 3.3 defines it.
 
-- `routepat` — patterns, the method set, and the policies a caller picks;
-- `routestep` — the segment scanner as `@value` state, which is the
-  device half;
-- `routetree` — the radix tree, and the conflicts it refuses at insert;
-- `routematch` — a path against a tree, and the four answers;
-- `routelink` — `path_for`, and the five links it refuses to build.
+A **pattern** is a path with holes in it. A segment is one of three
+kinds.
+
+| Segment | Written | Matches |
+| --- | --- | --- |
+| Literal | `users` | that segment exactly |
+| Parameter | `:id` | any one non-empty segment |
+| Catch-all | `*rest` | the remainder of the path, slashes included |
+
+A **route** is a pattern, a set of HTTP methods and an identifier the
+caller chooses. Matching a path answers that identifier together with
+the **bindings**: which part of the path each parameter took.
+
+The table is a **radix tree**. Patterns that share a prefix share the
+nodes for it, so one walk of the path decides the answer rather than a
+scan over every route.
+
+A **binding** is a **span**: a start and a length into the path string
+the caller already holds. Nothing is copied until a caller asks for the
+text.
+
+**Reverse routing** is the other direction: given a route's identifier
+and a value for each parameter, build the path that matches it.
+
+Every function in this package performs no input and no output. It
+holds no handlers: a route carries an integer the caller dispatches on.
+
+## Install
 
 ```
 novo pkg add router-nv
-novo pkg build
-novo test
 ```
 
-## The one example that will work
+## Example
 
-```novo ignore
-use routepat
+```novo
+use routelink
 use routematch
+use routepat
 use routetree
 
-// A table built once at start-up, and one request matched against it.
-fn dispatch(t: routetree.RouteTree, path: Str, method: Str) -> Int
-    match routematch.match_path(t, path, method)
-        RouteFound(m)         => m.id
-        RouteMethodMiss(_, _) => 405
-        RouteRedirect(_, s)   => s
-        RouteMiss             => 404
+fn main() [io]
+    // A table built once at start-up. An insert that would make two
+    // patterns ambiguous fails here rather than at the first request.
+    let empty = routetree.tree(routepat.web_policy())
+    match routetree.insert(empty, "/users/:id", routepat.methods_of([RouteGet]), 7)
+        Err(c) => println("that table cannot be built: ${c.message()}")
+        Ok(t)  =>
+            // One request against it.
+            match routematch.match_path(t, "/users/42", "GET")
+                RouteFound(m) =>
+                    // The parameter is a range into the path. This call
+                    // is what copies it.
+                    match routematch.param_str("/users/42", m, "id")
+                        Some(id) => println("route ${m.id} for user ${id}")
+                        None     => println("route ${m.id}")
+                RouteMethodMiss(_, allow) => println("405, Allow: ${allow}")
+                RouteRedirect(to, status) => println("${status} to ${to}")
+                RouteMiss                 => println("404")
+
+            // A link to the same route, built from the same table.
+            match routelink.path_for(t, 7, [RouteArg { name: "id", value: "42" }])
+                Ok(url) => println("link: ${url}")
+                Err(e)  => println("no link: ${e.message()}")
 ```
 
-## The load-bearing interface: `RouteOutcome`
+Build and test with `novo pkg build` and `novo test`. Today `novo test`
+fails on purpose: every test reaches a
+`not implemented: router-nv.<module>.<fn>` panic. The tests are the
+specification the implementation will have to satisfy.
 
-```novo ignore
-pub enum RouteOutcome
-    RouteFound(matched: RouteMatch)
-    RouteMethodMiss(matched: RouteMatch, allow: Str)
-    RouteRedirect(to: Str, status: Int)
-    RouteMiss
-```
+## What the package contains
 
-A router that answers `?Route` can say found or not found, and three of
-the four things a server does next are then guesses. One variant per
-HTTP answer, and each carries what that answer needs.
-
-`RouteMethodMiss` is the one that justifies the design. RFC 9110
-§ 15.5.6 makes the `Allow` header **mandatory** on a 405, and a router
-that scanned its table for the path and then compared methods has thrown
-the answer away by the time it discovers it needs it. Here the walk
-collects the union of the method sets it passed, so the header costs
-nothing extra and `allow` **is** the header's value.
-
-## Why this is not the standard library's router
-
-`compiler/stdlib/http_server.nv` already has one — `HttpRoute`,
-`HttpRouter`, `http.server.match_pattern` — and it is a perfectly good
-router for the program it is in. It is also `host`, and it cannot be
-anything else: `HttpRoute` holds
-`fn(HttpRequest) -> HttpResponse [io, fs, net, mutate]`, so the table
-carries the effects of the handlers in it. This package holds an `Int`
-the caller dispatches on, which is what lets the table be a `core` value
-— and is why a device, a wasm build and a test can all hold one.
-
-Four differences past the layer, and each of them is a thing the
-existing router cannot do rather than a thing it does slowly:
-
-| | `http.server` | router-nv |
-| --- | --- | --- |
-| match | linear scan, specificity score | radix walk, one pass |
-| per request | two `str.split` calls **per route tried** | no allocation |
-| parameters | url-decoded `Str` per route tried | spans into the caller's path |
-| 405 | `path_seen: Bool` — no `Allow` possible | the `Allow` header itself |
-| conflicts | not detected; one route silently wins | refused at insert, both named |
-| links | none | `path_for`, with five named refusals |
-
-`http.server`'s own source says the ordering rule exists "because the
-alternative — first match wins — makes `/*` shadow everything registered
-after it". That is the right fix for a list. A tree does not have the
-problem: two patterns that would both match meet at the node they share,
-and the insert that would have created the ambiguity fails.
-
-**What it would take for `orbit/http-server` and the `web` row to use
-this.** `http.server.router` becomes a `RouteTree` beside the handler
-list: `route(method, pattern, handler)` inserts into the tree and pushes
-the handler, dispatch matches once and indexes, and `HttpParam` is
-filled from the spans at the moment a handler is called rather than for
-every route tried. `http_server_route_score`, `http_server_sort_routes`,
-`http_server_match_pattern` and `http_server_pick_route` all delete —
-about 120 lines — and `http_server_method_not_allowed` grows the `Allow`
-header it cannot produce today. The one thing that does NOT move is
-`url_to_fs_path`: that is a security primitive about a filesystem, this
-package knows nothing about filesystems, and the two should not be
-confused because both are about paths.
-
-## Conflicts are refused at insert, with both spellings named
-
-A route table is written once at start-up. A refusal there is a failure
-at boot instead of a bug report in a month — and the message names both
-patterns, the segment they meet at, and **a path that reaches both**, so
-a caller who disagrees with the refusal can paste it into a test.
-
-| refused | why it is not an ordering question |
+| Module | Contents |
 | --- | --- |
-| `/users/:id` and `/users/:name` | parameter names are not part of what a pattern matches: these are one pattern written twice |
-| `/files/*rest` and `/files/:name` | both match `/files/a`, and no precedence rule makes that obvious to a reader |
-| two catch-alls at one node | the same, without even a spelling to tell them apart |
-| `/a/:id/b` and `/a/:key/c` | `params` would mean different things at one depth, which is how a handler reads somebody else's parameter |
+| `routepat` | A pattern parsed into segments, the method set, and the policy a table is built under. |
+| `routestep` | The segment walk as a `@value` struct of integers: one byte in, positions and flags out. |
+| `routetree` | The radix tree, insertion, and the conflicts refused at insert. |
+| `routematch` | A path matched against a tree, the four answers, and the bindings. |
+| `routelink` | A path built back from a route's identifier and its arguments. |
 
-**Not refused:** a literal beside a parameter. `/users/me` and
-`/users/:id` coexist, the literal wins, and that rule is *stated* rather
-than derived — it is what every router does and what every reader
-expects, and it is the one case where a precedence rule is clearer than
-a refusal.
+## How to choose an entry point
 
-Methods do not participate. `GET /a` and `POST /a` are one route with
-two methods; inserting the second merges the sets. That is what makes
-`allow_header` answerable.
+**`routematch.match_path` is the request path.** It answers one of four
+outcomes. **`match_path_head_as_get` treats a HEAD as a GET**, which is
+what RFC 9110 section 9.3.2 requires of a server that does not handle
+HEAD separately. **`match_id` is the shortest form**, answering only the
+route identifier.
 
-## Nothing is copied, and one refusal is a security property
+**`routetree.insert` parses the pattern and inserts.**
+`insert_parsed` takes a pattern already parsed, for a caller building
+many tables from one set of patterns. `would_conflict` asks without
+inserting.
 
-A match answers `RouteSpan`s — offsets into the path string the caller
-already holds. A handler that compares a parameter or parses it as an
-integer never materialises a `Str`; one that wants the text calls
-`span_str` and pays for that parameter alone.
+**`routelink.path_for` builds a link.** `path_for_with_tail` supplies
+the catch-all's remainder, and `path_for_into` appends to a buffer the
+caller owns.
 
-**The router never decodes**, and `RoutePolicy.decode_params` is `false`
-in both shipped policies. `%2F` is a slash that did **not** separate
-segments, so a router that decoded first would match
-`/files/a%2F..%2Fb` against `/files/:name` and hand the handler
-`a/../b` — a traversal the client's path never contained. Decoding
-happens after the match, on the span, with url-nv:
+**`routestep` is the walk with no strings in it.** See "Running on a
+microcontroller".
 
-```novo ignore
-use pct
-use routematch
+## The rules a user needs
 
-fn decoded_id(path: Str, m: routematch.RouteMatch) -> Str
-    match routematch.param_str(path, m, "id")
-        Some(raw) => pct.decode(raw)
-        None      => ""
-```
+1. **A match answers one of four outcomes, not an optional route.**
+   Each carries what the corresponding HTTP answer needs.
 
-`merge_slashes` is off for the same kind of reason: `//etc/passwd` and
-`/etc/passwd` are different paths, and a static-file route should be
-able to tell them apart.
+   | Outcome | What it means | The answer |
+   | --- | --- | --- |
+   | `RouteFound` | A route matched for this method | the handler |
+   | `RouteMethodMiss` | The path matched, the method did not | 405 with `Allow` |
+   | `RouteRedirect` | The path matches under its canonical spelling | 308 to `to` |
+   | `RouteMiss` | Nothing in the tree matches | 404 |
 
-## Links are built from the table, not written twice
+2. **`RouteMethodMiss` carries the `Allow` header's value.** RFC 9110
+   section 15.5.6 makes that header mandatory on a 405. The walk
+   collects the union of the method sets it passed, so the header costs
+   nothing beyond the match.
+3. **A redirect is 308, not 302.** A redirect that changed the method
+   would turn a POST into a GET and lose the body.
+4. **Conflicting patterns are refused at insert, and the refusal names
+   both.** A route table is built once at start-up, so a refusal there
+   is a failure at boot rather than a wrong answer months later. The
+   `RouteConflict` names both patterns, the segment they meet at, and a
+   path that reaches both.
 
-A template that writes `/users/${id}/posts` and a table that registers
-`/users/:id/posts` are two copies of one fact, and the pair goes wrong
-silently: the route moves, the template does not, and a reader gets a
-404 on a link the site generated for them. `routelink.path_for` makes
-the table the single source.
+   | Refused | Why |
+   | --- | --- |
+   | `/users/:id` and `/users/:name` | Parameter names are not part of what a pattern matches. These are one pattern written twice. |
+   | `/files/*rest` and `/files/:name` | Both match `/files/a`. |
+   | Two catch-alls at one node | The same, with no spelling to tell them apart. |
+   | `/a/:id/b` and `/a/:key/c` | The bindings would mean different things at one depth. |
 
-Five refusals, and each of them is a path that would have matched a
-*different* route or none:
+5. **A literal beside a parameter is not a conflict.** `/users/me` and
+   `/users/:id` coexist and the literal wins. That rule is stated
+   rather than derived.
+6. **Methods do not participate in a conflict.** `GET /a` and `POST /a`
+   are one route with two methods, and inserting the second merges the
+   sets. That is what makes the `Allow` header answerable.
+7. **A parameter never matches an empty segment**, and a catch-all
+   matches the remainder including its slashes.
+8. **A binding is a range into the path, not a string.**
+   `routematch.param_str` is the call that copies one, so a handler
+   that reads one parameter of four pays for one.
+9. **The router never decodes percent-encoding, and that is a security
+   property.** `%2F` is a slash that did not separate segments. A
+   router that decoded before matching would match `/files/a%2F..%2Fb`
+   against `/files/:name` and hand the handler `a/../b`, a traversal
+   the request's path never contained. Decode after the match, on the
+   span, with url-nv's `pct.decode`.
+10. **A run of slashes is not collapsed, for the same reason.**
+    `//etc/passwd` and `/etc/passwd` are different paths and a
+    static-file route should be able to tell them apart.
+11. **Case folding is ASCII only.** Full Unicode case folding needs a
+    table, and it would make `/İ` and `/i` the same route on some
+    machines. A URL whose meaning depends on a locale table is a
+    security bug.
+12. **Pass `match_path` the path, with the query already removed.**
+    This package does not parse a URL.
+13. **`routelink.path_for` refuses five things**, each of which would
+    build a path that matched a different route or none.
 
-| refused | what it would have built |
-| --- | --- |
-| a missing value | a path with `:id` still in it |
-| an unknown name | usually a misspelling, and a path with a parameter unfilled |
-| a `/` in a value | `/files/a/b` out of `/files/:name` — which that pattern never matches |
-| an empty value | `/users/` — and a parameter never matches an empty segment |
-| a `?` or `#` in a value | a path that ends early, with the rest read as a query |
+    | Refused | What it would have built |
+    | --- | --- |
+    | A missing value | a path with `:id` still in it |
+    | An unknown parameter name | a path with a parameter unfilled |
+    | A `/` in a value | `/files/a/b` from `/files/:name`, which that pattern never matches |
+    | An empty value | `/users/`, and a parameter never matches an empty segment |
+    | A `?` or `#` in a value | a path that ends early, with the rest read as a query |
 
-`path_for` does **not** percent-encode, and the name says so. It cannot
-know whether the value it was handed is already encoded, and a builder
-that encoded a half-encoded value turns `%20` into `%2520` — the bug
-every framework's URL builder has had at least once. A caller pipes each
-value through url-nv's `pct.encode` first.
+14. **`path_for` does not percent-encode.** It cannot know whether the
+    value it was handed is already encoded, and encoding a half-encoded
+    value turns `%20` into `%2520`. Pipe each value through url-nv's
+    `pct.encode` first.
+15. **Build links from the table, not from a template.** A template
+    that writes `/users/${id}/posts` beside a table that registers
+    `/users/:id/posts` is one fact written twice: the route moves, the
+    template does not, and a reader gets a 404 on a link the site
+    generated.
 
-## The device claim, and the half it covers
+## The two policies
 
-`@tier(embedded)` is claimed for **`routestep` and nothing else**, and
-`tests/embedded_probe.nv` builds for `--target=nrf52-qemu`.
+A policy is chosen once and carried with the tree.
 
-A firmware HTTP server — a sensor answering `/metrics`, a valve
-answering `PUT /state` — has six routes and four kilobytes of RAM. What
-it cannot afford is the list of strings `str.split(path, "/")` allocates
-per route per request. What it can afford is four integers in its own
-stack frame, fed the path a byte at a time as the bytes arrive off the
-socket. That is `RouteScan`, every field is an `Int`, and the struct is
-`@value`.
-
-`routepat`, `routetree`, `routematch` and `routelink` are **not** in the
-probe and are not claimed: a parsed pattern holds a list of segments, a
-tree holds nodes, a match holds bindings, and a built path is a new
-string. Every one of them allocates by construction. The claim is for
-the half that fits, and this paragraph is which half.
-
-A scan answers positions and flags rather than pieces, because splitting
-a path throws away the four facts a router needs: whether the path was
-absolute, whether a segment was empty, whether it ended in a slash, and
-where the remainder starts when a catch-all takes over.
-
-## The layer, and the two absent dependencies
-
-`core` — no effects. A path is a string the caller already holds and a
-match is arithmetic over it.
-
-**url-nv is not a dependency, and the absence is a finding.** Its `Span`
-is the same idea as `RouteSpan` and its percent-decoder is the one a
-caller should use on a bound parameter — but a router matches the path
-as it *arrived*, so this package never decodes, and taking the
-dependency would put a package in the request path that this one has no
-call for. It would also cost the device claim: the embedded probe builds
-this package's core modules **and everything they depend on**.
-
-**http-codec-nv is not one either.** A table is matched against a method
-and a path, and both arrive as strings. `H1Method` and `H1Request` are
-the shapes on the wire and belong to the server that parsed them.
-Keeping this package ignorant of them is what lets the standard
-library's `HttpRequest`, http-codec-nv's `H1Request` and a device's own
-eight-line parser all feed one table.
-
-openapi-nv depends on this package in the other direction: it reads a
-route table and derives the paths object rather than having them typed
-twice.
-
-## Where the names come from, and the ones that were taken
-
-Public type names are unique across the whole assembly, dependencies
-included.
-
-| here | the obvious name | why not |
+| Field | `strict_policy()` | `web_policy()` |
 | --- | --- | --- |
-| `RouteSpan` | `Span` | url-nv publishes `Span`, and it is a module name in use |
-| `RouteMatch` | `Match` | generic, and `HttpRouteMatch` is the standard library's |
-| `RouteParam`, `RouteBinding` | `Param` | `HttpParam` is the standard library's and `Param` is what four packages want |
-| `RouteTree` | `Router`, `Tree` | `HttpRouter` is the standard library's; `Tree` is certain to collide |
-| `RouteMethod`, `RouteMethodSet` | `Method` | http-codec-nv publishes `H1Method`; a bare `Method` would collide with both |
-| `RoutePolicy` | `Policy`, `Options` | both generic enough to collide with anything |
-| `RouteScan` | `Scan`, `Cursor` | `Cursor` is a standard library type |
-| module `routepat`, `routetree`, … | `router`, `route`, `path`, `match` | `path` is a standard library module, `match` is a keyword, and the other two are names a future package will want |
+| `trailing` | `RouteTrailingStrict` | `RouteTrailingRedirect` |
+| `case_rule` | `RouteCaseSensitive` | `RouteCaseSensitive` |
+| `decode_params` | false | false |
+| `merge_slashes` | false | false |
 
-Variants are prefixed for the same reason: a variant is constructed by
-name across the whole assembly, so `RouteMiss` rather than `Miss` and
-`RouteConflictDuplicate` rather than `Duplicate`.
+`RouteTrailingStrict` makes `/users` and `/users/` different paths,
+which is RFC 3986's own reading and the right default for an API.
+`RouteTrailingRedirect` matches both and reports the canonical
+spelling, so a website has one URL per page and tells a search engine
+which one. `RouteTrailingIgnore` matches both and says nothing.
 
-## The reference implementation
+## Running on a microcontroller
 
-**matchit** for the tree, the three segment kinds, the precedence of a
-literal over a parameter, and the decision to refuse conflicting routes
-at insert rather than order them. **werkzeug** for the reverse direction
-— `url_for`'s refusals are the five above — and for the trailing-slash
-policy being a policy at all. **axum** for the observation that the
-router wants to be usable without the server around it.
+novo-lang lets a package state which of its modules can run on a device
+with no heap allocator, and the compiler checks that claim on every
+build. Here the claim covers `routestep` and nothing else.
 
-The oracles are matchit's own `insert_conflict` and match suites, and
-werkzeug's `url_for` suite. Both are ported to
-`tests/routetree_tests.nv` and `tests/routematch_tests.nv`.
+A firmware HTTP server, such as a sensor answering `/metrics` or a
+valve answering `PUT /state`, has a handful of routes and a few
+kilobytes of RAM. What it cannot afford is the list of strings that
+splitting the path on `/` allocates, once per route tried. What it can
+afford is four integers in its own stack frame, fed the path a byte at
+a time as the bytes arrive off the socket. `RouteScan` is that struct,
+and every field is an integer.
 
-Deliberately left out, and where it goes instead:
-
-- **Handlers.** The table holds an `Int`; a table that held function
-  values would carry those functions' effects and could not be `core`.
-- **Middleware, extractors, state.** The `web` row on the plan.
-- **Host and scheme matching.** A router matches a path. Virtual hosts
-  are a dispatch *before* this one, over a header, and putting them here
-  would mean every route carried a host it did not use.
-- **Converters — werkzeug's `<int:id>`.** A type system bolted onto a
-  string. `routematch` answers a span and the caller parses it with
-  whatever it already trusts.
-- **Percent-decoding.** url-nv's `pct`, after the match, on the span.
-- **Query strings.** url-nv's `qs`. A router matches the path, and a
-  caller that has not split the target yet has not finished parsing the
-  request.
-- **Priority or weight per route.** The tree's precedence rules are
-  stated and total; a weight is a way to describe a table nobody can
-  predict.
-
-## Status
-
-Every function is `todo()`. Four suites, all red, all for the same
-reason — every assertion reaches `not implemented: router-nv.<fn>`,
-which is the expected result until the bodies land.
-
-```
-novo test --isolate tests/routepat_tests.nv     # patterns, policies, the method set, the scanner
-novo test --isolate tests/routetree_tests.nv    # insertion, and matchit's conflict cases
-novo test --isolate tests/routematch_tests.nv   # matching, the 405, and werkzeug's link refusals
+```bash
+novo build --target=nrf52-qemu tests/embedded_probe.nv
 ```
 
-`tests/embedded_probe.nv` is not a test: it is the device claim, built
-for `--target=nrf52-qemu` by the audit's `core-embedded` row.
+That command builds a Cortex-M4 executable today.
 
-`novo doc` renders and its examples compile.
+The scan answers positions and flags rather than pieces, because
+splitting a path throws away four facts a router needs: whether the
+path was absolute, whether a segment was empty, whether it ended in a
+slash, and where the remainder starts once a catch-all takes over.
+
+`routepat`, `routetree`, `routematch` and `routelink` are outside the
+claim. A parsed pattern holds a list of segments, a tree holds nodes, a
+match holds bindings, and a built path is a new string.
+
+## What is not included
+
+- **Handlers.** The table holds an integer. A table holding function
+  values would carry those functions' effects and could not declare no
+  effects itself.
+- **Middleware, extractors and shared state.** Those belong to a web
+  framework built over this.
+- **Host and scheme matching.** A router matches a path. Choosing by
+  virtual host is a dispatch before this one, over a header, and
+  putting it here would make every route carry a host it does not use.
+- **Typed parameters, such as Werkzeug's `<int:id>`.** A match answers
+  a span and the caller parses it with whatever it already trusts.
+- **Percent-decoding.** See rule 9.
+- **Query strings.** See rule 12.
+- **A priority or weight per route.** The precedence rules are stated
+  and total. A weight is a way to describe a table nobody can predict.
+- **A dependency on url-nv or on an HTTP package.** A method and a path
+  arrive as strings, which is what lets the standard library's
+  `HttpRequest`, http-codec-nv's `H1Request` and a device's own
+  eight-line parser all feed one table.
+
+## Related packages
+
+- [openapi-nv](https://novo-lang.org/packages/openapi-nv) derives an
+  OpenAPI paths object from a table built here, and compares a
+  hand-written document against one. It depends on this package.
+- [url-nv](https://novo-lang.org/packages/url-nv) percent-decodes a
+  bound parameter after the match, percent-encodes a value before
+  `path_for`, and splits a request target into a path and a query.
+- [http-codec-nv](https://novo-lang.org/packages/http-codec-nv) reads
+  the request whose method and path are matched here.
+- [static-nv](https://novo-lang.org/packages/static-nv) serves files,
+  and is what a catch-all route usually hands off to. Its path resolver
+  is a separate security question about a filesystem, which this
+  package knows nothing about.
+- `std.http_server` in the standard library has a router of its own. It
+  is `host`, because its route table holds handler functions and
+  therefore their effects. It scans linearly, splits the path per route
+  tried, does not detect conflicting patterns, cannot produce an
+  `Allow` header, and has no reverse routing.
+
+## Tests
+
+```bash
+novo test tests/routepat_tests.nv     # patterns, policies, the method set, the scanner
+novo test tests/routetree_tests.nv    # insertion and the conflict cases
+novo test tests/routematch_tests.nv   # matching, the 405, and the link refusals
+```
+
+The reference implementations are matchit, for the tree, the three
+segment kinds, the precedence of a literal over a parameter and the
+decision to refuse a conflict at insert, and Werkzeug, for the reverse
+direction and for the trailing-slash rule being a policy. The oracles
+are matchit's own `insert_conflict` and match suites and Werkzeug's
+`url_for` suite, ported into `tests/routetree_tests.nv` and
+`tests/routematch_tests.nv`. RFC 9110 section 15.5.6 is where the
+`Allow` header requirement comes from.
+
+The suite asserts each of the four refused conflicts, that a literal
+beside a parameter is allowed and wins, that a method miss carries the
+union of the method sets, that a parameter does not match an empty
+segment, that `%2F` is not decoded before matching, and each of the
+five link refusals.
+
+`tests/embedded_probe.nv` is the device claim as a program. It builds a
+Cortex-M4 executable against `routestep` alone.
+
+The tests compile today and fail at run, each on the
+`not implemented: router-nv.<module>.<fn>` panic that is its body. That
+is the expected state of an interface release. They turn green one at a
+time as bodies land.
+
+## Implementation status
+
+| Item | Implemented |
+| --- | --- |
+| Every `pub struct` and `pub enum` in the five modules | the types are declared |
+| `routepat.strict_policy`, `.web_policy` | no |
+| `routepat.parse_pattern`, `.pattern_params`, `.pattern_has_catch_all`, `.segment_text`, `.canonical` | no |
+| `routepat.methods_none`, `.methods_of`, `.methods_any`, `.with_method`, `.with_method_name` | no |
+| `routepat.has_method`, `.has_method_name`, `.methods_union`, `.methods_empty` | no |
+| `routepat.method_names`, `.allow_header`, `.method_name`, `.method_named` | no |
+| `routepat.RoutePatternError.message` | no |
+| `routestep.delimiter`, `.scan`, `.scan_byte`, `.scan_end`, `.scan_take_rest` | no |
+| `routestep.scan_segment_start`, `.scan_segment_len`, `.scan_boundary`, `.scan_segments` | no |
+| `routestep.scan_empty_segment`, `.scan_trailing_delimiter`, `.scan_absolute`, `.scan_taking_rest` | no |
+| `routestep.fold_ascii`, `.byte_matches`, `.byte_in_path`, `.byte_is_escape` | no |
+| `routetree.tree`, `.insert`, `.insert_parsed`, `.would_conflict` | no |
+| `routetree.route_count`, `.node_count`, `.policy`, `.route_ids`, `.describe` | no |
+| `routetree.pattern_of`, `.methods_of`, `.parsed_of` | no |
+| `routetree.RouteConflict.message` | no |
+| `routematch.match_path`, `.match_path_head_as_get`, `.match_id` | no |
+| `routematch.param`, `.param_str`, `.span_str`, `.span_empty` | no |
+| `routematch.allow_of`, `.status_of`, `.is_canonical_path`, `.canonical_path` | no |
+| `routelink.path_for`, `.path_for_pattern`, `.path_for_with_tail`, `.path_for_into` | no |
+| `routelink.arg`, `.value_ok`, `.tail_ok`, `.arity`, `RouteLinkError.message` | no |
+
+## Licence
+
+Apache-2.0. See `LICENSE`.
+
+<!-- docs/writing-a-readme.md is the style guide for this page. -->
