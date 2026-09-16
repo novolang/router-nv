@@ -311,8 +311,9 @@ union of the method sets, that a parameter does not match an empty
 segment, that `%2F` is not decoded before matching, and each of the
 five link refusals.
 
-`tests/embedded_probe.nv` is the device claim as a program. It builds a
-Cortex-M4 executable against `routestep` alone.
+`tests/embedded_probe.nv` is the program that shows `routestep` builds
+for a microcontroller with no heap allocator. It builds a Cortex-M4
+executable against `routestep` alone.
 
 The tests compile today and fail at run, each on the
 `not implemented: router-nv.<module>.<fn>` panic that is its body. That
