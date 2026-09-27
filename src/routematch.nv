@@ -1,103 +1,178 @@
-// routematch.nv — a path against a tree, and the four answers.
+// routematch.nv — a path matched against a tree, and the four answers.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
-// **THE LOAD-BEARING INTERFACE OF THIS PACKAGE IS `RouteOutcome`.**
-// A router that answers `?Route` can only say found or not found, and
-// three of the four things a server has to do next are then guesses.
-// The outcome enum has one variant per HTTP answer, and every variant
+// A match answers one of four outcomes, one per HTTP answer, and each
 // carries what that answer needs:
 //
-//   RouteFound(m)            dispatch on `m.id`, read `m.params`
-//   RouteMethodMiss(m, allow) 405, and `allow` IS the Allow header
-//   RouteRedirect(to, code)  308 to `to` — the trailing-slash policy
-//   RouteMiss                404
+//     RouteFound(m)             dispatch on `m.id`, read `m.params`
+//     RouteMethodMiss(m, allow) 405, with `allow` as the Allow header
+//     RouteRedirect(to, 308)    308 to `to`, the other spelling of a
+//                               trailing slash
+//     RouteMiss                 404
 //
-// `RouteMethodMiss` is the one that justifies the design.  RFC 9110
-// § 15.5.6 makes `Allow` mandatory on a 405, and a router that scanned
-// its table for the path and then compared methods has thrown the
-// answer away by the time it knows it needs it.  The standard library's
-// `HttpPick` carries `path_seen: Bool` for exactly this and cannot
-// produce the header, because a flag remembers that some route matched
-// and not WHICH methods those routes accepted.  Here the walk collects
-// the union as it goes, so the header costs nothing extra.
+// The path is split into segments by `routestep`'s scanner, and the
+// tree is walked from the root.  At each node a literal child is tried
+// first, then the parameter child, then the catch-all child, and a walk
+// that fails further down comes back and tries the next.  So
+// `/users/me` reaches a route `/users/me` before `/users/:id`, and
+// `/users/me/posts` still reaches `/users/:id/posts` when no route
+// continues from `/users/me`.
 //
-// PARAMETERS ARE SPANS, AND NOTHING IS COPIED.  A match answers offsets
-// into the path string the caller already holds.  A handler that
-// compares a parameter, or parses it as an integer, never materialises
-// a `Str`; one that wants the text calls `span_str` and pays for that
-// one parameter.  The standard library's router url-decodes every bound
-// parameter during the match, which allocates for every route it tries
-// and not only the one that wins.
-//
-// DECODING HAPPENS AFTER THE MATCH, NEVER BEFORE.  `%2F` is a slash
-// that did not separate segments.  A router that decoded the path first
-// would match `/files/a%2F..%2Fb` against `/files/:name` and hand the
-// handler `a/../b`, which is a directory traversal the path never
-// contained.  So this package matches the bytes as they arrived,
-// `RoutePolicy.decode_params` is off by default, and the decode a
-// caller wants is url-nv's `pct.decode` over a span answered here.
+// A parameter binds a span into the path, and nothing is copied until a
+// caller asks for the text.  The path is matched as the bytes arrived,
+// and never percent-decoded first: `%2F` is a slash that did not
+// separate segments, and decoding before the match would let
+// `/files/a%2F..%2Fb` hand `/files/:name` the traversal `a/../b`.
 
+use std.str
 use routepat
+use routestep
 use routetree
 
-// A parameter bound by a match: its name, and where its value is.
-//
-// The name is a `Str` because it came from the pattern, which the tree
-// owns and which outlives the request. The value is a span because it
-// points into the PATH, which the caller owns and which this package
-// must not copy.
+// RouteBinding is a name a match bound: the parameter's name, and where
+// its value is in the path.
 pub struct RouteBinding
     name: Str
     value: routepat.RouteSpan
 
-// A route that matched.
+// RouteMatch is a route that matched.
 pub struct RouteMatch
-    // The caller's own id for the route, as handed to `insert`.
+    // The caller's id for the route, as given to `routetree.insert`.
     id: Int
-    // The pattern that matched, as written. Carried so that a log line
-    // can name a route by its pattern rather than by an integer — which
-    // is the difference between a metric a person can read and one they
-    // have to join against a table.
+    // The pattern that matched, as written.
     pattern: Str
-    // Every parameter the pattern bound, in the pattern's own order.
+    // Every name the pattern bound, in the pattern's order, the
+    // catch-all included.
     params: [RouteBinding]
-    // The catch-all's span, for a pattern that ends in one; a zero
-    // span otherwise. Separate from `params` because a catch-all is not
-    // a segment — it is the remainder, slashes included — and a caller
-    // building a file path out of it needs to know it got the whole
-    // tail rather than one segment of it.
+    // The catch-all's span, for a pattern that ends in one: the rest of
+    // the path, slashes included.  A zero span otherwise.
     tail: routepat.RouteSpan
+    // Whether `param_str` percent-decodes, from the tree's
+    // `RoutePolicy.decode_params`.
+    decode: Bool
 
-// What matching a path against a tree answered.
+// RouteOutcome is what matching a path against a tree answered.
 pub enum RouteOutcome
-    // A route matched, for this method.
+    // A route matched, and accepts this method.
     RouteFound(matched: RouteMatch)
-    // The path matched, the method did not.
-    //
-    // `allow` is the union of every method set on every route this path
-    // reaches, already formatted as the `Allow` header's value. A server
-    // answers 405 and sends it; RFC 9110 § 15.5.6 says it must.
+    // A route matched and does not accept this method.  `allow` is the
+    // `Allow` header value of the route's method set, which RFC 9110
+    // section 15.5.6 requires on the 405.
     RouteMethodMiss(matched: RouteMatch, allow: Str)
-    // The path matches under the policy's canonical spelling and not as
-    // it was written.
-    //
-    // `to` is the canonical path — the same path with its trailing
-    // slash added or removed — and `status` is 308, because a redirect
-    // that changed the method would turn a POST into a GET and lose the
-    // body. Only `RouteTrailingRedirect` produces this;
-    // `RouteTrailingIgnore` answers `RouteFound` and
-    // `RouteTrailingStrict` answers `RouteMiss`.
+    // Under `RouteTrailingRedirect`, the path matches only with its
+    // trailing slash added or removed.  `to` is that spelling and
+    // `status` is 308, which keeps the method and the body (RFC 9110
+    // section 15.4.9).
     RouteRedirect(to: Str, status: Int)
-    // Nothing in the tree matches this path at all. 404.
+    // Nothing in the tree matches the path.  404.
     RouteMiss
 
-// Match a path for a method.
+// What a walk found: the route's index, the bindings and the tail.
+struct RouteHit
+    route: Int
+    params: [RouteBinding]
+    tail: routepat.RouteSpan
+
+// A path cut into segments: the spans to walk, and where the path ends
+// for a catch-all.
+struct RoutePathSegs
+    spans: [routepat.RouteSpan]
+    end: Int
+
+// The spans of a path's segments under a policy, or `None` for a path
+// that does not begin with `/`.
 //
-// `path` is the request target's path component with the query already
-// removed — this package does not parse a URL, because url-nv does and
-// because a device that split on `?` itself should not have to link a
-// URL parser to use a router.
+// The trailing slash of a path is an empty last segment, except under
+// `RouteTrailingIgnore`, which drops it.  Under `merge_slashes` the
+// empty segments of a run of slashes are dropped.
+fn segments_of(path: Str, policy: routepat.RoutePolicy) -> ?RoutePathSegs
+    let n = str.len(path)
+    var s = routestep.scan()
+    var spans: [routepat.RouteSpan] = []
+    for i in 0..n
+        s = routestep.scan_byte(s, str.byte_at_or(path, i, 0))
+        if routestep.scan_boundary(s)
+            spans = keep(spans, routestep.scan_segment_start(s), routestep.scan_segment_len(s), policy)
+    if not routestep.scan_absolute(s)
+        return None
+    let before = routestep.scan_segments(s)
+    s = routestep.scan_end(s)
+    if routestep.scan_segments(s) > before
+        spans = keep(spans, routestep.scan_segment_start(s), routestep.scan_segment_len(s), policy)
+    if n == 1 or not routestep.scan_trailing_delimiter(s)
+        return Some(RoutePathSegs { spans: spans, end: n })
+    if policy.trailing == RouteTrailingIgnore
+        return Some(RoutePathSegs { spans: spans, end: n - 1 })
+    spans = list.push(spans, RouteSpan { start: n, len: 0 })
+    Some(RoutePathSegs { spans: spans, end: n })
+
+// The spans with one more, unless it is empty and the policy merges
+// slashes.
+fn keep(spans: [routepat.RouteSpan], start: Int, len: Int,
+        policy: routepat.RoutePolicy) -> [routepat.RouteSpan]
+    if len == 0 and policy.merge_slashes
+        return spans[:]
+    list.concat(spans, [RouteSpan { start: start, len: len }])
+
+// Whether the path bytes a span covers equal a literal's key.
+fn literal_matches(path: Str, sp: routepat.RouteSpan, key: Str, fold: Bool) -> Bool
+    if sp.len != str.len(key)
+        return false
+    for i in 0..sp.len
+        if not routestep.byte_matches(str.byte_at_or(path, sp.start + i, 0), str.byte_at_or(key, i, 0), fold)
+            return false
+    true
+
+// The walk from node `here`, with segment `i` next.
+fn walk(here: routetree.RouteNode, path: Str, segs: RoutePathSegs, i: Int, fold: Bool) -> ?RouteHit
+    if i == list.len(segs.spans)
+        if here.route >= 0
+            return Some(RouteHit { route: here.route, params: [], tail: RouteSpan { start: 0, len: 0 } })
+        return None
+    let seg = segs.spans[i]
+    for c in here.literals
+        if literal_matches(path, seg, c.key, fold)
+            if let Some(hit) = walk(c, path, segs, i + 1, fold)
+                return Some(hit)
+    if let Some(pn) = here.param
+        if seg.len > 0
+            if let Some(hit) = walk(pn, path, segs, i + 1, fold)
+                let b = RouteBinding { name: pn.text, value: seg }
+                return Some(RouteHit { route: hit.route, params: list.concat([b], hit.params), tail: hit.tail })
+    if let Some(rest) = here.catch_all
+        let tail = RouteSpan { start: seg.start, len: segs.end - seg.start }
+        return Some(RouteHit { route: rest.route,
+            params: [RouteBinding { name: rest.text, value: tail }],
+            tail: tail })
+    None
+
+// The route a path reaches, ignoring methods, or `None`.
+fn find(t: routetree.RouteTree, path: Str) -> ?RouteHit
+    let fold = t.policy.case_rule == RouteCaseInsensitiveAscii
+    match segments_of(path, t.policy)
+        Some(segs) => walk(t.root, path, segs, 0, fold)
+        None       => None
+
+// The match a hit describes.
+fn match_of(t: routetree.RouteTree, hit: RouteHit) -> RouteMatch
+    let r = t.routes[hit.route]
+    RouteMatch { id: r.id,
+        pattern: r.pattern.source,
+        params: hit.params,
+        tail: hit.tail,
+        decode: t.policy.decode_params }
+
+// The other spelling of a path's trailing slash: removed when it has
+// one, added when it has none.
+fn other_spelling(path: Str) -> Str
+    if str.ends_with(path, "/")
+        return str.slice(path, 0, str.len(path) - 1)
+    path + "/"
+
+// match_path matches a path for a method.
+//
+// `path` is the path of the request target with the query already
+// removed; this package does not parse a URL.  A path that does not
+// begin with `/` is `RouteMiss`.
 //
 // ```novo
 // use routepat
@@ -105,53 +180,159 @@ pub enum RouteOutcome
 // use routetree
 //
 // fn main() [io]
-//     var t = routetree.tree(routepat.strict_policy())
-//     match routematch.match_path(t, "/users/7", "GET")
-//         RouteFound(m)         => println(m.pattern)
-//         RouteMethodMiss(_, a) => println(a)
-//         RouteRedirect(to, _)  => println(to)
-//         RouteMiss             => println("404")
+//     match routetree.insert(routetree.tree(routepat.strict_policy()), "/users/:id", routepat.methods_of([RouteGet]), 3)
+//         Err(c) => println(c.message())
+//         Ok(t)  =>
+//             match routematch.match_path(t, "/users/7", "GET")
+//                 RouteFound(m)         => println(m.pattern)   // /users/:id
+//                 RouteMethodMiss(_, a) => println(a)
+//                 RouteRedirect(to, _)  => println(to)
+//                 RouteMiss             => println("404")
 // ```
 pub fn match_path(t: routetree.RouteTree, path: Str, method: Str) -> RouteOutcome []
-    todo("router-nv.routematch.match_path")
+    match find(t, path)
+        Some(hit) =>
+            let r = t.routes[hit.route]
+            let m = match_of(t, hit)
+            if routepat.has_method_name(r.methods, method)
+                return RouteFound(m)
+            RouteMethodMiss(m, routepat.allow_header(r.methods))
+        None      =>
+            if t.policy.trailing != RouteTrailingRedirect or path == "/"
+                return RouteMiss
+            let other = other_spelling(path)
+            match find(t, other)
+                Some(_) => RouteRedirect(other, 308)
+                None    => RouteMiss
 
-// Match a path for a method, with HEAD falling back to GET.
+// match_path_head_as_get matches a path for a method, with HEAD
+// answered by a GET route when no route accepts HEAD.
 //
-// RFC 9110 § 9.3.2 makes HEAD identical to GET but for the body, and a
-// server that 405s a HEAD reads as down to every uptime monitor, load
-// balancer and link checker there is. This is that rule as a separate
-// function rather than a flag on `match_path`, because it is a SERVER'S
-// policy and not a table's fact: `routepat.has_method_name` still
-// answers `false` for HEAD on a GET-only route, so `allow_header` never
-// claims a route the caller did not register.
+// RFC 9110 section 9.3.2 makes HEAD a GET without the body, and a
+// server that answers HEAD with 405 looks down to monitors and link
+// checkers.  A route that accepts HEAD itself is answered first.  The
+// `Allow` header of a method miss still lists only what was registered.
 //
-// An explicitly registered HEAD route always wins; the fallback only
-// runs when nothing matched the HEAD.
+// ```novo
+// use routepat
+// use routematch
+// use routetree
+//
+// fn main() [io]
+//     match routetree.insert(routetree.tree(routepat.strict_policy()), "/", routepat.methods_of([RouteGet]), 1)
+//         Err(c) => println(c.message())
+//         Ok(t)  => println("${routematch.status_of(routematch.match_path_head_as_get(t, "/", "HEAD"))}")   // 200
+// ```
 pub fn match_path_head_as_get(t: routetree.RouteTree, path: Str, method: Str) -> RouteOutcome []
-    todo("router-nv.routematch.match_path_head_as_get")
+    let first = match_path(t, path, method)
+    if method != "HEAD"
+        return first
+    match first
+        RouteMethodMiss(_, _) =>
+            match match_path(t, path, "GET")
+                RouteFound(m) => RouteFound(m)
+                _             => first
+        _                     => first
 
-// Which route id a path reaches, ignoring methods entirely.
+// match_id is the id of the route a path reaches, ignoring methods, or
+// `None`.
 //
-// The cheap question, for a caller that has one handler per path — a
-// static-file server, a device with six routes — and for a test that
-// only wants to know where a path lands.
+// For a caller with one handler per path, such as a static-file server,
+// and for a test that asks where a path lands.
+//
+// ```novo
+// use routepat
+// use routematch
+// use routetree
+//
+// fn main() [io]
+//     match routetree.insert(routetree.tree(routepat.strict_policy()), "/files/*rest", routepat.methods_of([RouteGet]), 4)
+//         Err(c) => println(c.message())
+//         Ok(t)  => println("${routematch.match_id(t, "/files/a/b") ?? -1}")   // 4
+// ```
 pub fn match_id(t: routetree.RouteTree, path: Str) -> ?Int []
-    todo("router-nv.routematch.match_id")
+    match find(t, path)
+        Some(hit) => Some(t.routes[hit.route].id)
+        None      => None
 
-// A bound parameter's span, by name.
-pub fn param(m: RouteMatch, name: Str) -> ?routepat.RouteSpan []
-    todo("router-nv.routematch.param")
-
-// A bound parameter's text, copied out of the path.
+// param is the span a name was bound to, or `None`.
 //
-// `path` is passed again rather than held by the match, and that is the
-// whole sans-IO discipline in one signature: the match does not own the
-// string it pointed into, so a caller cannot keep a match past the
-// buffer it describes without noticing.
-pub fn param_str(path: Str, m: RouteMatch, name: Str) -> ?Str []
-    todo("router-nv.routematch.param_str")
+// ```novo
+// use routematch
+// use routepat
+//
+// fn main() [io]
+//     let m = RouteMatch {
+//         id: 1, pattern: "/users/:id", decode: false, tail: RouteSpan { start: 0, len: 0 },
+//         params: [RouteBinding { name: "id", value: RouteSpan { start: 7, len: 2 } }] }
+//     println("${(routematch.param(m, "id") ?? RouteSpan { start: 0, len: 0 }).len}")   // 2
+// ```
+pub fn param(m: RouteMatch, name: Str) -> ?routepat.RouteSpan []
+    for b in m.params
+        if b.name == name
+            return Some(b.value)
+    None
 
-// The text a span covers.
+// The value of a hexadecimal digit, or -1.
+fn hex_value(b: Int) -> Int
+    if b >= '0' and b <= '9'
+        return b - '0'
+    if b >= 'a' and b <= 'f'
+        return b - 'a' + 10
+    if b >= 'A' and b <= 'F'
+        return b - 'A' + 10
+    -1
+
+// A string with each `%` and two hexadecimal digits replaced by the
+// byte they spell (RFC 3986 section 2.1).  A `%` not followed by two
+// hexadecimal digits is kept as it is.
+fn percent_decoded(s: Str) -> Str
+    let n = str.len(s)
+    let sb = str.builder_new_cap(n)
+    var skip = 0
+    for i in 0..n
+        if skip > 0
+            skip = skip - 1
+            continue
+        let b = str.byte_at_or(s, i, 0)
+        let hi = hex_value(str.byte_at_or(s, i + 1, -1))
+        let lo = hex_value(str.byte_at_or(s, i + 2, -1))
+        if b == '%' and hi >= 0 and lo >= 0
+            str.builder_append_char(sb, hi * 16 + lo)
+            skip = 2
+        else
+            str.builder_append_char(sb, b)
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    out
+
+// param_str is the text a name was bound to, copied out of the path, or
+// `None`.
+//
+// `path` is the string the match was made against.  The match holds
+// spans into it and not the string.  When the tree's policy sets
+// `decode_params`, the text is percent-decoded.
+//
+// ```novo
+// use routematch
+// use routepat
+//
+// fn main() [io]
+//     let m = RouteMatch {
+//         id: 1, pattern: "/users/:id", decode: false, tail: RouteSpan { start: 0, len: 0 },
+//         params: [RouteBinding { name: "id", value: RouteSpan { start: 7, len: 2 } }] }
+//     println(routematch.param_str("/users/42", m, "id") ?? "unbound")   // 42
+// ```
+pub fn param_str(path: Str, m: RouteMatch, name: Str) -> ?Str []
+    match param(m, name)
+        Some(sp) =>
+            let text = span_str(path, sp)
+            if m.decode
+                return Some(percent_decoded(text))
+            Some(text)
+        None     => None
+
+// span_str is the text a span covers in `path`.
 //
 // ```novo
 // use routematch
@@ -159,43 +340,114 @@ pub fn param_str(path: Str, m: RouteMatch, name: Str) -> ?Str []
 //
 // fn main() [io]
 //     let sp = RouteSpan { start: 7, len: 1 }
-//     println(routematch.span_str("/users/7", sp))
+//     println(routematch.span_str("/users/7", sp))   // 7
 // ```
 pub fn span_str(path: Str, sp: routepat.RouteSpan) -> Str []
-    todo("router-nv.routematch.span_str")
+    str.slice(path, sp.start, sp.start + sp.len)
 
-// Whether a span covers nothing.
+// span_empty says whether a span covers no byte.
 //
-// Not the same question as "did it match": a catch-all that matched the
-// empty remainder has a zero-length span and DID match, which is the
-// distinction `/files/*rest` against `/files/` turns on.
+// An empty span can be a match: a catch-all that matched an empty rest,
+// as `/files/*rest` does for `/files/`.
+//
+// ```novo
+// use routematch
+// use routepat
+//
+// fn main() [io]
+//     println("${routematch.span_empty(RouteSpan { start: 7, len: 0 })}")   // true
+// ```
 pub fn span_empty(sp: routepat.RouteSpan) -> Bool []
-    todo("router-nv.routematch.span_empty")
+    sp.len == 0
 
-// The `Allow` header value for an outcome, or `""` where there is none.
+// allow_of is the `Allow` header value for an outcome: the one a
+// `RouteMethodMiss` carries, the matched route's methods for a
+// `RouteFound`, which is what an `OPTIONS` handler sends, and an empty
+// string otherwise.
 //
-// `RouteMethodMiss` carries it; `RouteFound` answers the matched
-// route's own set, which is what an `OPTIONS` handler sends.
+// ```novo
+// use routepat
+// use routematch
+// use routetree
+//
+// fn main() [io]
+//     match routetree.insert(routetree.tree(routepat.strict_policy()), "/", routepat.methods_of([RouteGet, RoutePost]), 1)
+//         Err(c) => println(c.message())
+//         Ok(t)  => println(routematch.allow_of(t, routematch.match_path(t, "/", "GET")))   // GET, POST
+// ```
 pub fn allow_of(t: routetree.RouteTree, o: RouteOutcome) -> Str []
-    todo("router-nv.routematch.allow_of")
+    match o
+        RouteMethodMiss(_, allow) => allow
+        RouteFound(m)             =>
+            let i = routetree.route_with(t, m.id, m.pattern)
+            if i < 0
+                return ""
+            routepat.allow_header(t.routes[i].methods)
+        _                         => ""
 
-// The HTTP status an outcome implies: 200, 405, 308 or 404.
+// status_of is the HTTP status an outcome implies: 200, 405, the
+// redirect's status, or 404.
 //
-// A convenience, and a statement: every outcome this router produces
-// maps to exactly one status, which is the property that makes the
-// enum worth having.  200 stands for "the handler decides" — the router
-// has no opinion past dispatch.
+// 200 means that the handler decides.
+//
+// ```novo
+// use routematch
+//
+// fn main() [io]
+//     println("${routematch.status_of(RouteMiss)}")   // 404
+// ```
 pub fn status_of(o: RouteOutcome) -> Int []
-    todo("router-nv.routematch.status_of")
+    match o
+        RouteFound(_)            => 200
+        RouteMethodMiss(_, _)    => 405
+        RouteRedirect(_, status) => status
+        RouteMiss                => 404
 
-// Whether a path is the canonical spelling of itself under a policy.
+// is_canonical_path says whether a path is its own canonical spelling
+// under a policy (see `canonical_path`).
 //
-// What `RouteTrailingRedirect` tests before it redirects, published
-// because a static-site generator writing links wants the same answer
-// without a tree to ask.
+// ```novo
+// use routematch
+// use routepat
+//
+// fn main() [io]
+//     println("${routematch.is_canonical_path("/about/", routepat.web_policy())}")   // false
+// ```
 pub fn is_canonical_path(path: Str, policy: routepat.RoutePolicy) -> Bool []
-    todo("router-nv.routematch.is_canonical_path")
+    canonical_path(path, policy) == path
 
-// The canonical spelling of a path under a policy.
+// canonical_path is a path's canonical spelling under a policy, with no
+// tree to consult.
+//
+// Under `merge_slashes`, a run of slashes is one slash.  Under
+// `RouteTrailingIgnore` and `RouteTrailingRedirect`, a trailing slash
+// is removed, except from the root `/`.  A tree whose pattern ends in a
+// slash redirects to that spelling instead, which `match_path` answers.
+//
+// ```novo
+// use routematch
+// use routepat
+//
+// fn main() [io]
+//     println(routematch.canonical_path("/about/", routepat.web_policy()))   // /about
+// ```
 pub fn canonical_path(path: Str, policy: routepat.RoutePolicy) -> Str []
-    todo("router-nv.routematch.canonical_path")
+    var out = path
+    if policy.merge_slashes
+        out = merged_slashes(path)
+    if policy.trailing == RouteTrailingStrict or str.len(out) <= 1 or not str.ends_with(out, "/")
+        return out
+    str.slice(out, 0, str.len(out) - 1)
+
+// A path with each run of slashes written as one.
+fn merged_slashes(path: Str) -> Str
+    let sb = str.builder_new_cap(str.len(path))
+    var previous = 0
+    for i in 0..str.len(path)
+        let b = str.byte_at_or(path, i, 0)
+        if not (b == '/' and previous == '/')
+            str.builder_append_char(sb, b)
+        previous = b
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    out

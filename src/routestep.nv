@@ -1,209 +1,380 @@
 // routestep.nv — the segment scanner, as `@value` state.
 //
-// Every body here is a `todo()`; the signatures are the design.
+// A path is a sequence of segments separated by `/` (RFC 3986 section
+// 3.3).  The scanner walks a path one byte at a time and carries four
+// integers: where it is, where the current segment starts, how many
+// segments have closed, and a set of flags.  It stores no byte, so a
+// scan needs no buffer and no heap, and a device can feed it a path as
+// the bytes arrive.
 //
-// THIS MODULE IS THE DEVICE CLAIM.  A firmware HTTP server has a route
-// table of six entries and four kilobytes of RAM, and the one thing it
-// cannot do is what `str.split(path, "/")` does — allocate a list of
-// strings per route per request.  What it can do is walk the path once,
-// a byte at a time, carrying four integers in its own stack frame, and
-// that is exactly what `RouteScan` is.  Every field is an `Int`, the
-// struct is `@value`, and a scan of a path has no heap in it at all.
+// Splitting a path on `/` loses four facts a router needs, and the
+// scan keeps each as a flag: whether the path began with `/`, whether a
+// segment was empty (`//users` is not `/users`), whether the path ended
+// in `/`, and whether the scan has stopped segmenting because a
+// catch-all takes the rest.
 //
-// THE HOST HALF USES THE SAME MACHINE.  `routematch` walks a path with
-// this scanner and reports parameters as spans into the caller's string
-// — so the property the device needs, "nothing is copied", is the
-// property the host gets for free.  The two halves are not two
-// implementations of a walk; they are one walk, called from two places.
+// `RouteScan` holds integers only, because a `@value` struct holds
+// scalars (SPEC section 14.2).  A scan therefore answers positions,
+// never text, and it has no refusal: an empty segment or a trailing
+// delimiter is a flag, and the caller decides under its own policy
+// whether that is an error.
 //
-// WHAT A SCAN ANSWERS, AND WHY IT IS THE HARD PART.  Segmenting a path
-// looks like splitting on `/` and is not:
-//
-//   * `/` is one empty segment or none, depending on who is asking;
-//   * `/users/` has a trailing slash, and `RouteTrailing` is a policy
-//     precisely because that fact has to survive the walk;
-//   * `//users` has an EMPTY segment in it, which is a different path
-//     from `/users` and which a static-file route must be able to
-//     refuse;
-//   * a catch-all binds the remainder INCLUDING its slashes, so the
-//     walk has to be able to stop segmenting and take the rest.
-//
-// A scanner that answered only "the segments" would have thrown all
-// four away, which is why this one answers positions and flags rather
-// than pieces.
-//
-// WHAT THE `@value` SHAPE COSTS, SAID PLAINLY.  A `@value` struct holds
-// scalars only (SPEC § 14.2), so nothing here names a `Str`: the caller
-// feeds bytes and reads offsets, and turning an offset into text is the
-// caller's own slice on the host and never happens at all on a device.
-// A refusal has nowhere to go either, because a `Result` payload is not
-// a position a `@value` type may occupy (SPEC § 14.5).  So the facts a
-// caller would have read off a refusal are flags on the scan instead —
-// `scan_empty_segment` and `scan_trailing_delimiter` are the two that
-// matter — and the caller decides which of them is an error under its
-// own policy.  base64-nv's decoder answers the same constraint the same
-// way.
-
-// The delimiter, as an integer, so a caller feeding bytes does not have
-// to know it is `/`.
-//
-// Public because a device that wants to find the next delimiter itself
-// — a memchr over a buffer — needs the byte this scanner agrees with,
-// and two spellings of `47` in two files is one place for them to
-// disagree.
-pub fn delimiter() -> Int []
-    todo("router-nv.routestep.delimiter")
+// Every function here carries `@tier(embedded)`, so a string, a list
+// or an allocation introduced in this module is refused by the
+// compiler.
 
 // A path walk in progress: four integers and no allocation.
 //
-// The whole state a device carries while matching one path against one
-// pattern.  Copied by value into and out of every step, which is what
-// makes the walk re-startable: a server that has to wait for more bytes
-// keeps the struct and resumes.
+// A scan is copied into and out of every step, so a server that has to
+// wait for more bytes keeps the struct and resumes.  Read it through
+// the functions below; the bit positions in `flags` belong to this
+// module.
 pub @value
 struct RouteScan
-    // Byte offset of the next byte to feed.  Starts at 0 and counts
-    // every byte the scan has seen, delimiters included.
+    // The offset of the next byte to feed: every byte seen so far,
+    // delimiters included.
     pos: Int
-    // Byte offset where the current segment begins — one past the
-    // delimiter that opened it.
+    // The offset where the current segment begins, one past the
+    // delimiter that opened it.  Right after a delimiter closes a
+    // segment, it is still the start of the segment that closed.
     seg_start: Int
-    // How many complete segments the scan has closed.  `/a/b` closes
-    // two; `/a/b/` closes two and opens an empty third.
+    // How many segments have closed.  `/a/b` closes two when it ends,
+    // and `/a/b/` closes two and leaves an empty third open.
     seg_index: Int
-    // Bit flags the scan accumulates: whether a segment just closed,
-    // whether an empty segment has been seen, whether the path began
-    // with a delimiter, whether the last byte was one, and whether the
-    // scan has been told to stop segmenting.  Read with the predicates
-    // below rather than by masking, so the bit positions stay this
-    // module's business.
+    // The flags, as bits.
     flags: Int
 
-// A fresh scan, before any byte.
-pub fn scan() -> RouteScan []
-    todo("router-nv.routestep.scan")
+// The byte just fed closed a segment.
+const FLAG_BOUNDARY = 1
+// A segment of length zero has closed.
+const FLAG_EMPTY = 2
+// The path began with a delimiter.
+const FLAG_ABSOLUTE = 4
+// The last byte fed was a delimiter.
+const FLAG_LAST_DELIMITER = 8
+// The scan takes the rest of the path as one span.
+const FLAG_REST = 16
+// The scan has been told the path ended.
+const FLAG_ENDED = 32
 
-// Feed one byte and answer the scan after it.
+// delimiter is the byte that separates segments, `/`, as an integer.
 //
-// A delimiter closes the current segment and opens the next; anything
-// else extends the current one. The byte is never stored: a scan that
-// remembered bytes would need a buffer, and a buffer is the thing this
-// shape exists to avoid.
+// A device that searches a buffer for the next delimiter itself uses
+// this value, so that it and the scanner agree.
+//
+// ```novo
+// use routestep
+//
+// fn main() [io]
+//     println("${routestep.delimiter()}")   // 47
+// ```
+pub @tier(embedded)
+fn delimiter() -> Int []
+    '/'
+
+// Whether a flag is set.
+@tier(embedded)
+fn has_flag(s: RouteScan, flag: Int) -> Bool []
+    s.flags / flag % 2 == 1
+
+// The flags with one set.
+@tier(embedded)
+fn set_flag(flags: Int, flag: Int) -> Int []
+    if flags / flag % 2 == 1
+        flags
+    else
+        flags + flag
+
+// The flags with one cleared.
+@tier(embedded)
+fn clear_flag(flags: Int, flag: Int) -> Int []
+    if flags / flag % 2 == 1
+        flags - flag
+    else
+        flags
+
+// scan is a scan that has seen no byte.
+//
+// ```novo
+// use routestep
+//
+// fn main() [io]
+//     println("${routestep.scan_segments(routestep.scan())}")   // 0
+// ```
+pub @tier(embedded)
+fn scan() -> RouteScan []
+    RouteScan { pos: 0, seg_start: 0, seg_index: 0, flags: 0 }
+
+// scan_byte feeds one byte and answers the scan after it.
+//
+// A delimiter closes the current segment and opens the next, except the
+// one that begins an absolute path, which only opens the first segment.
+// Any other byte extends the current segment.  After `scan_take_rest`,
+// no byte closes a segment.
 //
 // ```novo
 // use routestep
 //
 // fn main() [io]
 //     var s = routestep.scan()
-//     s = routestep.scan_byte(s, 47)
-//     s = routestep.scan_byte(s, 97)
-//     println(string_of_int(routestep.scan_segment_start(s)))
+//     s = routestep.scan_byte(s, '/')
+//     s = routestep.scan_byte(s, 'a')
+//     println("${routestep.scan_segment_start(s)}")   // 1
 // ```
-pub fn scan_byte(s: RouteScan, byte: Int) -> RouteScan []
-    todo("router-nv.routestep.scan_byte")
+pub @tier(embedded)
+fn scan_byte(s: RouteScan, byte: Int) -> RouteScan []
+    var start = s.seg_start
+    if has_flag(s, FLAG_BOUNDARY)
+        start = s.pos
+    var flags = clear_flag(s.flags, FLAG_BOUNDARY)
+    if byte != '/'
+        return RouteScan { pos: s.pos + 1,
+            seg_start: start,
+            seg_index: s.seg_index,
+            flags: clear_flag(flags, FLAG_LAST_DELIMITER) }
+    flags = set_flag(flags, FLAG_LAST_DELIMITER)
+    if has_flag(s, FLAG_REST)
+        return RouteScan { pos: s.pos + 1, seg_start: start, seg_index: s.seg_index, flags: flags }
+    if s.pos == 0
+        return RouteScan { pos: 1, seg_start: 1, seg_index: 0, flags: set_flag(flags, FLAG_ABSOLUTE) }
+    flags = set_flag(flags, FLAG_BOUNDARY)
+    if s.pos == start
+        flags = set_flag(flags, FLAG_EMPTY)
+    RouteScan { pos: s.pos + 1, seg_start: start, seg_index: s.seg_index + 1, flags: flags }
 
-// Tell the scan the path has ended.
+// scan_end tells the scan the path has ended, and answers the scan
+// after it.
 //
-// Closes the open segment, if there is one, and settles the trailing
-// flags. A scan that is never ended has a final segment nobody counted,
-// which is the bug this call exists to make impossible to write.
-pub fn scan_end(s: RouteScan) -> RouteScan []
-    todo("router-nv.routestep.scan_end")
-
-// Stop segmenting: everything from here is one span.
+// A segment still open and not empty is closed and counted.  An empty
+// one after a final delimiter is not counted, and
+// `scan_trailing_delimiter` answers true.
 //
-// What a catch-all does. After this the scan still counts bytes, so
-// `scan_segment_start` and `pos` bound the tail, but a delimiter no
-// longer closes anything.
-pub fn scan_take_rest(s: RouteScan) -> RouteScan []
-    todo("router-nv.routestep.scan_take_rest")
-
-// Where the current segment starts.
-pub fn scan_segment_start(s: RouteScan) -> Int []
-    todo("router-nv.routestep.scan_segment_start")
-
-// How long the current segment is so far.
+// ```novo
+// use routestep
 //
-// After `scan_boundary` answers true this is the length of the segment
-// that just closed, which is the only moment it is worth reading.
-pub fn scan_segment_len(s: RouteScan) -> Int []
-    todo("router-nv.routestep.scan_segment_len")
+// fn main() [io]
+//     var s = routestep.scan()
+//     s = routestep.scan_byte(s, '/')
+//     s = routestep.scan_byte(s, 'a')
+//     println("${routestep.scan_segments(routestep.scan_end(s))}")   // 1
+// ```
+pub @tier(embedded)
+fn scan_end(s: RouteScan) -> RouteScan []
+    var start = s.seg_start
+    if has_flag(s, FLAG_BOUNDARY)
+        start = s.pos
+    let flags = set_flag(clear_flag(s.flags, FLAG_BOUNDARY), FLAG_ENDED)
+    if s.pos > start and not has_flag(s, FLAG_REST)
+        return RouteScan { pos: s.pos, seg_start: start, seg_index: s.seg_index + 1, flags: flags }
+    RouteScan { pos: s.pos, seg_start: start, seg_index: s.seg_index, flags: flags }
 
-// Whether the byte just fed closed a segment.
-pub fn scan_boundary(s: RouteScan) -> Bool []
-    todo("router-nv.routestep.scan_boundary")
-
-// How many segments have closed.
-pub fn scan_segments(s: RouteScan) -> Int []
-    todo("router-nv.routestep.scan_segments")
-
-// Whether the scan has seen a segment of length zero between two
-// delimiters.
+// scan_take_rest stops segmenting: from the next byte, the rest of the
+// path is one span.
 //
-// `//users` and `/users` are different paths, and this is the fact that
-// tells them apart. `RoutePolicy.merge_slashes` is a caller deciding to
-// ignore it, on purpose, rather than a scanner deciding for them.
-pub fn scan_empty_segment(s: RouteScan) -> Bool []
-    todo("router-nv.routestep.scan_empty_segment")
-
-// Whether the path ended with a delimiter.
+// This is what a catch-all does.  The scan still counts bytes, so
+// `scan_segment_start` and the position bound the rest.
 //
-// What `RouteTrailing` is a policy about. Answered by the scan rather
-// than recovered afterwards from the string, because a device that
-// streamed the path past has no string left to look at.
-pub fn scan_trailing_delimiter(s: RouteScan) -> Bool []
-    todo("router-nv.routestep.scan_trailing_delimiter")
-
-// Whether the path began with a delimiter, as an absolute path must.
-pub fn scan_absolute(s: RouteScan) -> Bool []
-    todo("router-nv.routestep.scan_absolute")
-
-// Whether the scan has been put into take-the-rest mode.
-pub fn scan_taking_rest(s: RouteScan) -> Bool []
-    todo("router-nv.routestep.scan_taking_rest")
-
-// ── The comparison arithmetic ────────────────────────────────────────
+// ```novo
+// use routestep
 //
-// Matching a literal segment is a byte comparison, and the only thing
-// that makes it interesting is the case policy. Both halves fold
-// through the same function so that a device and a host cannot come to
-// disagree about what `/Users` matches.
+// fn main() [io]
+//     let s = routestep.scan_take_rest(routestep.scan_byte(routestep.scan(), '/'))
+//     println("${routestep.scan_taking_rest(s)}")   // true
+// ```
+pub @tier(embedded)
+fn scan_take_rest(s: RouteScan) -> RouteScan []
+    var start = s.seg_start
+    if has_flag(s, FLAG_BOUNDARY)
+        start = s.pos
+    RouteScan { pos: s.pos,
+        seg_start: start,
+        seg_index: s.seg_index,
+        flags: set_flag(clear_flag(s.flags, FLAG_BOUNDARY), FLAG_REST) }
 
-// Fold one byte under the ASCII case rule: `A`..`Z` become `a`..`z`,
-// and every other byte is itself.
+// scan_segment_start is where the current segment starts.  Right after
+// a delimiter closed a segment, it is where that segment started.
 //
-// ASCII AND NOTHING ELSE, and the reason is a security one rather than
-// a scope one. Unicode case folding is locale-sensitive in exactly one
-// well-known place — Turkish dotless i — so a router that folded
-// `/İSTANBUL` with a Unicode table would route it to `/istanbul` on one
-// machine and not on another. A URL whose meaning depends on a locale
-// table is a bug nothing in a test suite would catch.
-pub fn fold_ascii(byte: Int) -> Int []
-    todo("router-nv.routestep.fold_ascii")
+// ```novo
+// use routestep
+//
+// fn main() [io]
+//     let s = routestep.scan_byte(routestep.scan(), '/')
+//     println("${routestep.scan_segment_start(s)}")   // 1
+// ```
+pub @tier(embedded)
+fn scan_segment_start(s: RouteScan) -> Int []
+    s.seg_start
 
-// Whether two bytes match under a case rule.
+// scan_segment_len is how long the current segment is so far.
 //
-// `fold` is `false` for the byte-for-byte rule and `true` for the ASCII
-// one — a `Bool` rather than `RouteCase`, because a `@value`-tier
-// caller cannot hold an enum and this is the module a device calls.
-// `routepat.RouteCase` is the host's spelling of the same choice, and
-// `routematch` is what converts one to the other.
-pub fn byte_matches(a: Int, b: Int, fold: Bool) -> Bool []
-    todo("router-nv.routestep.byte_matches")
+// Right after `scan_boundary` answers true, it is the length of the
+// segment that just closed.
+//
+// ```novo
+// use routestep
+//
+// fn main() [io]
+//     var s = routestep.scan_byte(routestep.scan(), '/')
+//     s = routestep.scan_byte(routestep.scan_byte(s, 'a'), 'b')
+//     println("${routestep.scan_segment_len(s)}")   // 2
+// ```
+pub @tier(embedded)
+fn scan_segment_len(s: RouteScan) -> Int []
+    if has_flag(s, FLAG_BOUNDARY)
+        return s.pos - 1 - s.seg_start
+    s.pos - s.seg_start
 
-// Whether a byte may appear in a path at all.
+// scan_boundary says whether the byte just fed closed a segment.
 //
-// False for the C0 controls, for a space, and for `?` and `#` — the
-// last two because they END the path in a request target, so a path
-// containing one is a target somebody split wrongly.
-pub fn byte_in_path(byte: Int) -> Bool []
-    todo("router-nv.routestep.byte_in_path")
+// ```novo
+// use routestep
+//
+// fn main() [io]
+//     let s = routestep.scan_byte(routestep.scan_byte(routestep.scan_byte(routestep.scan(), '/'), 'a'), '/')
+//     println("${routestep.scan_boundary(s)}")   // true
+// ```
+pub @tier(embedded)
+fn scan_boundary(s: RouteScan) -> Bool []
+    has_flag(s, FLAG_BOUNDARY)
 
-// Whether a percent-encoded byte begins here.
+// scan_segments is how many segments have closed.
 //
-// A router never decodes — `RoutePolicy.decode_params` says so — but it
-// does have to know an escape when it sees one, because `%2F` is a
-// slash that did not separate segments and a caller that decoded before
-// matching would have routed a path the client never wrote.
-pub fn byte_is_escape(byte: Int) -> Bool []
-    todo("router-nv.routestep.byte_is_escape")
+// ```novo
+// use routestep
+//
+// fn main() [io]
+//     let s = routestep.scan_byte(routestep.scan_byte(routestep.scan_byte(routestep.scan(), '/'), 'a'), '/')
+//     println("${routestep.scan_segments(s)}")   // 1
+// ```
+pub @tier(embedded)
+fn scan_segments(s: RouteScan) -> Int []
+    s.seg_index
+
+// scan_empty_segment says whether a segment of length zero has closed:
+// two delimiters in a row.
+//
+// `//users` and `/users` are different paths, and this flag tells them
+// apart.
+//
+// ```novo
+// use routestep
+//
+// fn main() [io]
+//     let s = routestep.scan_byte(routestep.scan_byte(routestep.scan(), '/'), '/')
+//     println("${routestep.scan_empty_segment(s)}")   // true
+// ```
+pub @tier(embedded)
+fn scan_empty_segment(s: RouteScan) -> Bool []
+    has_flag(s, FLAG_EMPTY)
+
+// scan_trailing_delimiter says whether the last byte fed was a
+// delimiter; after `scan_end`, whether the path ended with one.
+//
+// ```novo
+// use routestep
+//
+// fn main() [io]
+//     let s = routestep.scan_byte(routestep.scan_byte(routestep.scan_byte(routestep.scan(), '/'), 'a'), '/')
+//     println("${routestep.scan_trailing_delimiter(routestep.scan_end(s))}")   // true
+// ```
+pub @tier(embedded)
+fn scan_trailing_delimiter(s: RouteScan) -> Bool []
+    has_flag(s, FLAG_LAST_DELIMITER)
+
+// scan_absolute says whether the path began with a delimiter, as an
+// absolute path does.
+//
+// ```novo
+// use routestep
+//
+// fn main() [io]
+//     println("${routestep.scan_absolute(routestep.scan_byte(routestep.scan(), 'a'))}")   // false
+// ```
+pub @tier(embedded)
+fn scan_absolute(s: RouteScan) -> Bool []
+    has_flag(s, FLAG_ABSOLUTE)
+
+// scan_taking_rest says whether `scan_take_rest` has been called.
+//
+// ```novo
+// use routestep
+//
+// fn main() [io]
+//     println("${routestep.scan_taking_rest(routestep.scan())}")   // false
+// ```
+pub @tier(embedded)
+fn scan_taking_rest(s: RouteScan) -> Bool []
+    has_flag(s, FLAG_REST)
+
+// fold_ascii folds one byte under the ASCII case rule: `A` to `Z`
+// become `a` to `z`, and every other byte is itself.
+//
+// Only ASCII folds.  A Unicode case rule differs between locales, for
+// the Turkish dotless i among others, so it would make one URL mean
+// different routes on different machines.
+//
+// ```novo
+// use routestep
+//
+// fn main() [io]
+//     println("${routestep.fold_ascii('Q')}")   // 113
+// ```
+pub @tier(embedded)
+fn fold_ascii(byte: Int) -> Int []
+    if byte >= 'A' and byte <= 'Z'
+        return byte + 32
+    byte
+
+// byte_matches says whether two bytes match: exactly when `fold` is
+// false, and after `fold_ascii` when it is true.
+//
+// `fold` is a `Bool` rather than a `routepat.RouteCase`, so a device
+// calls this with no enum.  `routematch` converts one to the other.
+//
+// ```novo
+// use routestep
+//
+// fn main() [io]
+//     println("${routestep.byte_matches('A', 'a', true)}")    // true
+//     println("${routestep.byte_matches('A', 'a', false)}")   // false
+// ```
+pub @tier(embedded)
+fn byte_matches(a: Int, b: Int, fold: Bool) -> Bool []
+    if fold
+        return fold_ascii(a) == fold_ascii(b)
+    a == b
+
+// byte_in_path says whether a byte may appear in a path.
+//
+// False for the control characters, a space, `?` and `#`.  The last two
+// end the path in a request target (RFC 3986 section 3.3), so a path
+// holding one was split wrongly.  Bytes from 0x80 up are allowed, as
+// servers receive them in practice.
+//
+// ```novo
+// use routestep
+//
+// fn main() [io]
+//     println("${routestep.byte_in_path('?')}")   // false
+// ```
+pub @tier(embedded)
+fn byte_in_path(byte: Int) -> Bool []
+    if byte < 0x21 or byte == 0x7F
+        return false
+    byte != '?' and byte != '#'
+
+// byte_is_escape says whether a byte begins a percent-encoded octet:
+// `%`.
+//
+// This package never decodes before matching.  `%2F` is a slash that
+// did not separate segments.
+//
+// ```novo
+// use routestep
+//
+// fn main() [io]
+//     println("${routestep.byte_is_escape('%')}")   // true
+// ```
+pub @tier(embedded)
+fn byte_is_escape(byte: Int) -> Bool []
+    byte == '%'

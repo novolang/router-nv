@@ -1,92 +1,145 @@
 // routelink.nv — a path built from the route it will match.
 //
-// Every body here is a `todo()`; the signatures are the design.
+// A link written as a template, `/users/${id}/posts`, beside a table
+// that registers `/users/:id/posts`, is one fact written twice: when
+// the route moves and the template does not, the site links to a 404.
+// `path_for` builds the link from the pattern in the table, so a
+// changed pattern is a refused call where the link is built.  Flask
+// calls this `url_for` and Django `reverse`.
 //
-// THE REVERSE DIRECTION IS NOT A CONVENIENCE.  A template that writes
-// `/users/${id}/posts` and a table that registers `/users/:id/posts`
-// are two copies of one fact, and the pair goes wrong silently: the
-// route moves, the template does not, and what a reader gets is a 404
-// on a link the site itself generated.  `path_for` makes the table the
-// single source — a link is built from the same pattern the request is
-// matched against, so a pattern that changed and a link that did not is
-// a refused call at the moment the link is built rather than a dead
-// link in production.
+// Each refusal is a path that would have matched another route or none:
+// a missing value, a value for a name the pattern does not bind, a
+// value with a `/` in it for a parameter, an empty value, and a value
+// holding a byte a path may not carry.
 //
-// Django calls this `reverse`, Flask `url_for`, Rails `*_path`; every
-// framework with a route table grows it, and the ones that grew it late
-// grew it after the dead links.
-//
-// WHAT IT REFUSES, AND WHY EACH REFUSAL IS BETTER THAN A STRING.  A
-// missing parameter, an extra one, a value with a `/` in it where the
-// pattern wanted one segment, an empty value where the pattern binds a
-// parameter — each of them produces a path that matches a DIFFERENT
-// route or no route, and each is refused by name.  The third is the one
-// worth the trouble: `path_for("/files/:name", [("name", "a/b")])`
-// looks like it produced `/files/a/b` and has in fact produced a path
-// that `/files/:name` will never match, because a parameter binds one
-// segment.  Answering `Err` there is the difference between a link that
-// fails at the build and one that fails at the click.
-//
-// ENCODING IS THE CALLER'S, AND THE SIGNATURE SAYS SO.  `path_for` does
-// not percent-encode, because it does not know whether the value it was
-// handed is already encoded — and a function that encoded a
-// half-encoded value would turn `%20` into `%2520`, which is the bug
-// every framework's URL builder has had at least once.  What it does
-// instead is REFUSE the values that would build a wrong path, which is
-// the half a builder can decide without guessing; a caller who wants
-// encoding pipes each value through url-nv's `pct.encode` with the path
-// set first, and the README shows that line.
+// Nothing is percent-encoded.  A value may already be encoded, and
+// encoding it again turns `%20` into `%2520`.  A caller encodes each
+// value with url-nv's `pct.encode` first.
 
+use std.str
 use routepat
+use routestep
 use routetree
 
-// A value for one parameter.
-//
-// A pair and not a map: a pattern binds between zero and a handful of
-// parameters, the order is the pattern's, and a caller writing a list
-// literal at a call site is writing the same thing they would write
-// into a map with more punctuation.
+// RouteArg is a value for one parameter.
 pub struct RouteArg
     name: Str
     value: Str
 
-// Why a path could not be built.
+// RouteLinkError is why a path could not be built.
 pub enum RouteLinkError
     // The tree has no route with this id.
     RouteLinkNoSuchRoute(id: Int)
-    // The pattern binds a parameter the caller gave no value for.
+    // The pattern binds a name that no argument gives a value for.
     RouteLinkMissingArg(name: Str)
-    // The caller gave a value for a parameter the pattern does not
-    // bind. Refused rather than ignored: an extra argument is almost
-    // always a misspelled one, and ignoring it produces a path with a
-    // parameter still unfilled.
+    // An argument names something the pattern does not bind.  An extra
+    // argument is usually a misspelled one.
     RouteLinkUnknownArg(name: Str)
-    // A value for a `:param` contains a `/`.
-    //
-    // The refusal that earns this type. A parameter binds ONE segment,
-    // so a value with a slash in it builds a path the pattern cannot
-    // match — and it does it silently, because the string looks right.
+    // A value for a parameter holds a `/`.  A parameter binds one
+    // segment, so the path would not match the pattern.
     RouteLinkSegmentInValue(name: Str, value: Str)
-    // A value for a `:param` is empty. A parameter never matches an
-    // empty segment, so `/users/` is not `/users/:id` and the path
-    // would not match its own route.
+    // A value for a parameter is empty.  A parameter never matches an
+    // empty segment.
     RouteLinkEmptyValue(name: Str)
-    // A value contains a byte a path may not carry — a control byte, a
-    // space, `?` or `#`. The last two would end the path and turn the
-    // rest of the value into a query or a fragment, which is how a
-    // parameter becomes an open redirect.
+    // A value holds a byte a path may not carry: a control character, a
+    // space, `?` or `#`.  `?` and `#` would end the path and turn the
+    // rest of the value into a query or a fragment.
     RouteLinkBadByte(name: Str, byte: Int)
 
-// The standard `Error` implementation, so a refused link is reported by
+// RouteLinkError is an `Error`, so a refused link is reported by
 // anything that reports errors.
+//
+// ```novo
+// use routelink
+//
+// fn main() [io]
+//     println(RouteLinkMissingArg("id").message())
+// ```
 impl Error for RouteLinkError
-    // The one-line report: which parameter, and what was wrong with the
-    // value. The value is quoted in the message, because the caller who
-    // has to fix it is looking at a template rather than at this call.
+    // One line: which parameter, and what was wrong with its value.
     fn message(self) -> Str
-        todo("router-nv.routelink.RouteLinkError.message")
+        match self
+            RouteLinkNoSuchRoute(id)         => "no route has the id ${id}"
+            RouteLinkMissingArg(name)        => "no value for \"${name}\""
+            RouteLinkUnknownArg(name)        => "the pattern binds no \"${name}\""
+            RouteLinkSegmentInValue(name, v) => "the value \"${v}\" for \"${name}\" holds a slash, and a parameter is one segment"
+            RouteLinkEmptyValue(name)        => "the value for \"${name}\" is empty"
+            RouteLinkBadByte(name, byte)     => "the value for \"${name}\" holds byte ${byte}, which a path may not carry"
 
-// Build the path a route id would match, with these parameter values.
+// The first byte of a value a path may not carry, or -1.
+fn bad_byte(value: Str) -> Int
+    for i in 0..str.len(value)
+        let b = str.byte_at_or(value, i, 0)
+        if not routestep.byte_in_path(b)
+            return b
+    -1
+
+// Checks a value for a parameter.
+fn check_value(name: Str, value: Str) -> Result<Unit, RouteLinkError>
+    if str.len(value) == 0
+        return Err(RouteLinkEmptyValue(name))
+    let b = bad_byte(value)
+    if b >= 0
+        return Err(RouteLinkBadByte(name, b))
+    if str.contains(value, "/")
+        return Err(RouteLinkSegmentInValue(name, value))
+    Ok(())
+
+// Checks a catch-all's rest.
+fn check_tail(name: Str, value: Str) -> Result<Unit, RouteLinkError>
+    let b = bad_byte(value)
+    if b >= 0
+        return Err(RouteLinkBadByte(name, b))
+    Ok(())
+
+// The name of a pattern's catch-all, or an empty string.
+fn catch_all_name(p: routepat.RoutePattern) -> Str
+    if routepat.pattern_has_catch_all(p)
+        return routepat.segment_text(p, list.len(p.segments) - 1)
+    ""
+
+// The text of each segment of the path a pattern builds, in order, with
+// the catch-all's rest last when there is one.
+fn built_parts(p: routepat.RoutePattern, args: [RouteArg],
+               rest: ?Str) -> Result<[Str], RouteLinkError>
+    let names = routepat.pattern_params(p)
+    let tail_name = catch_all_name(p)
+    for a in args
+        let bound = list.contains(names, a.name) and (a.name != tail_name or rest == None)
+        if not bound
+            return Err(RouteLinkUnknownArg(a.name))
+    var parts: [Str] = []
+    for i in 0..list.len(p.segments)
+        let text = routepat.segment_text(p, i)
+        match p.segments[i].kind
+            RouteSegLiteral  =>
+                parts = list.push(parts, text)
+            RouteSegParam    =>
+                let value = arg(args, text) ?? ""
+                if arg(args, text) == None
+                    return Err(RouteLinkMissingArg(text))
+                check_value(text, value)!
+                parts = list.push(parts, value)
+            RouteSegCatchAll =>
+                let value = rest ?? (arg(args, text) ?? "")
+                if rest == None and arg(args, text) == None
+                    return Err(RouteLinkMissingArg(text))
+                check_tail(text, value)!
+                parts = list.push(parts, value)
+    Ok(parts)
+
+// The path the parts of a pattern make.
+fn joined(parts: [Str]) -> Str
+    if list.len(parts) == 0
+        return "/"
+    "/" + str.join(parts, "/")
+
+// path_for builds the path a route id matches, with these values for
+// its parameters.
+//
+// A catch-all takes its value from an argument named after it, with the
+// catch-all's rules: `/` allowed, and empty allowed.
+// `path_for_with_tail` gives it separately.
 //
 // ```novo
 // use routelink
@@ -94,63 +147,163 @@ impl Error for RouteLinkError
 // use routetree
 //
 // fn main() [io]
-//     let t = routetree.tree(routepat.strict_policy())
-//     match routelink.path_for(t, 0, [RouteArg { name: "id", value: "7" }])
-//         Ok(p)  => println(p)
-//         Err(_) => println("refused")
+//     match routetree.insert(routetree.tree(routepat.strict_policy()), "/users/:id", routepat.methods_any(), 3)
+//         Err(c) => println(c.message())
+//         Ok(t)  =>
+//             match routelink.path_for(t, 3, [RouteArg { name: "id", value: "7" }])
+//                 Ok(p)  => println(p)   // /users/7
+//                 Err(e) => println(e.message())
 // ```
 pub fn path_for(t: routetree.RouteTree, id: Int, args: [RouteArg]) -> Result<Str, RouteLinkError> []
-    todo("router-nv.routelink.path_for")
+    let Some(p) = routetree.parsed_of(t, id) else
+        return Err(RouteLinkNoSuchRoute(id))
+    path_for_pattern(p, args)
 
-// Build a path from a pattern that is not in a tree.
+// path_for_pattern builds a path from a pattern that is not in a tree.
 //
-// For a caller that has a pattern and no table — a documentation
-// generator, a test — and for openapi-nv, which turns a route table
-// into a document and needs the pattern's own spelling back.
+// For a caller with a pattern and no table, such as a documentation
+// generator.
+//
+// ```novo
+// use routelink
+// use routepat
+//
+// fn main() [io]
+//     match routepat.parse_pattern("/users/:id/posts")
+//         Err(e) => println(e.message())
+//         Ok(p)  =>
+//             match routelink.path_for_pattern(p, [RouteArg { name: "id", value: "7" }])
+//                 Ok(built) => println(built)   // /users/7/posts
+//                 Err(e)    => println(e.message())
+// ```
 pub fn path_for_pattern(p: routepat.RoutePattern,
                         args: [RouteArg]) -> Result<Str, RouteLinkError> []
-    todo("router-nv.routelink.path_for_pattern")
+    let parts = built_parts(p, args, None)!
+    Ok(joined(parts))
 
-// Build the path with the catch-all's remainder supplied separately.
+// path_for_with_tail builds the path a route id matches, with the
+// catch-all's rest given separately.
 //
-// A catch-all takes slashes, which every other parameter refuses, so it
-// cannot be one more `RouteArg` without making the slash rule
-// conditional. A separate argument is the rule made visible: `rest` may
-// contain `/` and a `RouteArg` may not.
+// A catch-all's rest may hold `/`, which a parameter's value may not,
+// so it is its own argument.  For a route with no catch-all, `rest` is
+// not used.
+//
+// ```novo
+// use routelink
+// use routepat
+// use routetree
+//
+// fn main() [io]
+//     match routetree.insert(routetree.tree(routepat.strict_policy()), "/files/*rest", routepat.methods_any(), 4)
+//         Err(c) => println(c.message())
+//         Ok(t)  =>
+//             match routelink.path_for_with_tail(t, 4, [], "a/b.txt")
+//                 Ok(p)  => println(p)   // /files/a/b.txt
+//                 Err(e) => println(e.message())
+// ```
 pub fn path_for_with_tail(t: routetree.RouteTree, id: Int, args: [RouteArg],
                           rest: Str) -> Result<Str, RouteLinkError> []
-    todo("router-nv.routelink.path_for_with_tail")
+    let Some(p) = routetree.parsed_of(t, id) else
+        return Err(RouteLinkNoSuchRoute(id))
+    let parts = built_parts(p, args, Some(rest))!
+    Ok(joined(parts))
 
-// Append the built path to a buffer the caller owns.
+// path_for_into writes the path `path_for` builds into a cursor the
+// caller owns, and answers how many bytes it wrote.
 //
-// The allocation-free form, for a server writing a `Location` header
-// straight into its response buffer. Answers the number of bytes
-// appended, or the refusal.
+// For a server writing a `Location` header into its response buffer.
+// The bytes go through the cursor's `put_u8`, which panics past the end
+// of the buffer as every cursor write does, so a caller checks
+// `dst.remaining()` against the longest path it builds.
+//
+// ```novo
+// use routelink
+// use routepat
+// use routetree
+//
+// fn main() [io]
+//     match routetree.insert(routetree.tree(routepat.strict_policy()), "/users/:id", routepat.methods_any(), 3)
+//         Err(c) => println(c.message())
+//         Ok(t)  =>
+//             var dst = bytes.cursor_be(bytes.zeros(32))
+//             match routelink.path_for_into(t, 3, [RouteArg { name: "id", value: "7" }], dst)
+//                 Ok(n)  => println("${n} bytes")   // 8 bytes
+//                 Err(e) => println(e.message())
+// ```
 pub fn path_for_into(t: routetree.RouteTree, id: Int, args: [RouteArg],
-                     mut dst: Cursor) -> Result<Int, RouteLinkError> []
-    todo("router-nv.routelink.path_for_into")
+                     var dst: Cursor) -> Result<Int, RouteLinkError> []
+    let Some(p) = routetree.parsed_of(t, id) else
+        return Err(RouteLinkNoSuchRoute(id))
+    let parts = built_parts(p, args, None)!
+    if list.len(parts) == 0
+        dst.put_u8('/')
+        return Ok(1)
+    var n = 0
+    for part in parts
+        dst.put_u8('/')
+        for i in 0..str.len(part)
+            dst.put_u8(str.byte_at_or(part, i, 0))
+        n = n + 1 + str.len(part)
+    Ok(n)
 
-// The value for a parameter, or `None`.
+// arg is the value an argument list gives a name, or `None`.
+//
+// ```novo
+// use routelink
+//
+// fn main() [io]
+//     println(routelink.arg([RouteArg { name: "id", value: "7" }], "id") ?? "none")   // 7
+// ```
 pub fn arg(args: [RouteArg], name: Str) -> ?Str []
-    todo("router-nv.routelink.arg")
+    for a in args
+        if a.name == name
+            return Some(a.value)
+    None
 
-// Whether a value may stand for a `:param` — one segment, non-empty,
-// and no byte a path may not carry.
+// value_ok says whether a value may stand for a parameter: not empty,
+// no `/`, and no byte a path may not carry.
 //
-// Published so a caller can check a value where it is produced rather
-// than where the link is built, which is where the person who can fix
-// it is.
+// A caller checks a value with it where the value is produced.
+//
+// ```novo
+// use routelink
+//
+// fn main() [io]
+//     println("${routelink.value_ok("a/b")}")   // false
+// ```
 pub fn value_ok(value: Str) -> Bool []
-    todo("router-nv.routelink.value_ok")
+    match check_value("", value)
+        Ok(_)  => true
+        Err(_) => false
 
-// Whether a value may stand for a `*catch_all` — the same rules, minus
-// the one-segment rule, and an empty value allowed.
-pub fn tail_ok(value: Str) -> Bool []
-    todo("router-nv.routelink.tail_ok")
-
-// How many parameters a route id binds, catch-all included.
+// tail_ok says whether a value may stand for a catch-all's rest: no
+// byte a path may not carry.  `/` and the empty string are allowed.
 //
-// What a caller checks their argument list against before building, and
-// what a documentation generator prints.
+// ```novo
+// use routelink
+//
+// fn main() [io]
+//     println("${routelink.tail_ok("a/b/c.txt")}")   // true
+// ```
+pub fn tail_ok(value: Str) -> Bool []
+    match check_tail("", value)
+        Ok(_)  => true
+        Err(_) => false
+
+// arity is how many names a route id binds, the catch-all included, or
+// `None` for an id the tree does not hold.
+//
+// ```novo
+// use routelink
+// use routepat
+// use routetree
+//
+// fn main() [io]
+//     match routetree.insert(routetree.tree(routepat.strict_policy()), "/a/:x/*rest", routepat.methods_any(), 1)
+//         Err(c) => println(c.message())
+//         Ok(t)  => println("${routelink.arity(t, 1) ?? -1}")   // 2
+// ```
 pub fn arity(t: routetree.RouteTree, id: Int) -> ?Int []
-    todo("router-nv.routelink.arity")
+    match routetree.parsed_of(t, id)
+        Some(p) => Some(list.len(routepat.pattern_params(p)))
+        None    => None

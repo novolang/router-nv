@@ -1,134 +1,123 @@
-// routetree.nv — the route table as a radix tree, and the conflicts it
+// routetree.nv — the route table as a tree, and the conflicts it
 // refuses at insert.
 //
-// Every body here is a `todo()`; the signatures are the design.
+// The tree has one node per segment of a pattern, and patterns that
+// share their leading segments share those nodes.  A node has literal
+// children, at most one parameter child and at most one catch-all
+// child.  A match walks the path once from the root, and never looks at
+// a route whose leading segments the path does not have.
 //
-// THE TREE IS A VALUE.  `insert` answers a new tree rather than
-// mutating one, so a table assembled at start-up is a value a server
-// hands to every worker, and two workers cannot see a half-built table.
-// That is not a style preference: `http.server.router` sorts its route
-// list at construction for exactly this reason, and the note in its
-// source says so.
+// The tree is a value.  `insert` answers a new tree and leaves the one
+// it was given as it was: it builds new nodes along the path the
+// pattern takes and shares every other node with the old tree.  A
+// table built at start-up can be handed to every worker of a server,
+// and no worker sees a half-built table.
 //
-// WHY A TREE RATHER THAN A SORTED LIST.  The standard library's router
-// scans a list of routes and tries each pattern in specificity order,
-// which is O(routes x segments) per request with two `str.split` calls
-// inside the loop.  A radix tree walks the path once: every route that
-// shares a prefix shares the walk, so a table of four hundred routes
-// costs what a table of four costs for the segments they have in
-// common.  matchit measures this at roughly an order of magnitude on a
-// realistic table, and the reason is not the constant factor — it is
-// that the tree never looks at a route whose prefix the path did not
-// take.
+// An insert that would make the table ambiguous is refused, and the
+// refusal names both patterns.  The refused pairs:
 //
-// CONFLICTS ARE REFUSED AT INSERT, WITH BOTH SPELLINGS NAMED.  This is
-// the design decision the package is built around, and it is the one
-// the standard library's router cannot make: a list-with-scores has no
-// moment at which two patterns meet, so `/users/:id` and `/users/:name`
-// both go in, one silently wins, and the handler for the other is dead
-// code nobody can see is dead.  In a tree they meet at the node they
-// share, and the insert that would have created the ambiguity fails
-// with both patterns in the message.  A route table is written once at
-// start-up; a refusal there is a stack trace at boot instead of a bug
-// report in a month.
+// - the same canonical pattern twice, such as `/users/:id` and
+//   `/users/:name`, because a parameter's name is not part of what a
+//   pattern matches;
+// - two catch-alls at one node;
+// - a catch-all and a parameter at one node, such as `/files/*rest` and
+//   `/files/:name`, which both match `/files/a`;
+// - a parameter at a node that already binds one under another name,
+//   such as `/a/:id/b` and `/a/:key/c`, which would make one position
+//   of the path mean two different names.
 //
-// WHAT COUNTS AS A CONFLICT, exactly:
+// A literal beside a parameter is not a conflict.  `/users/me` and
+// `/users/:id` both match `/users/me`, and the literal wins.
 //
-//   * the same canonical pattern twice — `/a/:x` and `/a/:y` are the
-//     same pattern, because parameter names are not part of what a
-//     pattern matches;
-//   * two catch-alls reachable at one node;
-//   * a catch-all and a parameter at one node — `/files/*rest` and
-//     `/files/:name` both match `/files/a`, and no ordering rule makes
-//     that unambiguous to a reader;
-//   * a parameter whose name differs from the one already bound at that
-//     position by another route — `/a/:id/b` and `/a/:key/c` would make
-//     `params` mean different things at the same depth, which is how a
-//     handler reads somebody else's parameter.
-//
-// WHAT IS NOT A CONFLICT: a literal beside a parameter.  `/users/me`
-// and `/users/:id` both match `/users/me`, the literal wins, and that
-// rule is stated rather than derived — it is what every router does,
-// it is what a reader expects, and it is the one case where a
-// precedence rule is clearer than a refusal.
-//
-// METHODS DO NOT PARTICIPATE.  `GET /a` and `POST /a` are one route
-// with two methods, not two routes; inserting the second merges the
-// method set.  That is what makes `allow_header` answerable, and it is
-// why a conflict is about PATHS and never about verbs.
+// Methods take no part in a conflict.  The same pattern inserted again
+// with the same id and another method set is one route whose set is
+// the union of the two.
 
+use std.str
 use routepat
 
-// A route table.
-//
-// Opaque on purpose: the node layout is where every future optimisation
-// lives — a prefix compressed into one node, a first-byte jump table, a
-// separate wildcard chain — and publishing it would make each of those
-// a breaking change.  What a caller may ask is below.
-pub struct RouteTree
-    // How many routes have been inserted.  Route ids are handed out by
-    // the caller, so this is a count and not a maximum.
-    route_count: Int
-    // How many nodes the tree holds.  Public because it is the number
-    // that says whether the prefix sharing is working: a table of forty
-    // routes over a REST API should be well under forty times its
-    // average depth, and a tree that is not is one whose patterns share
-    // no prefixes.
-    node_count: Int
-    // The deepest path from the root, in segments.  What bounds a match:
-    // a walk visits at most this many nodes.
-    depth: Int
-    // The policy every match and every `path_for` against this tree
-    // uses.  Carried here rather than passed per call so that matching
-    // and link building cannot disagree about what a trailing slash
-    // means.
-    policy: routepat.RoutePolicy
+// One node of the tree.
+struct RouteNode
+    // The segment kind this node matches.
+    kind: routepat.RouteSegKind
+    // A literal's text as first written, or a parameter's name.
+    text: Str
+    // A literal's text as the policy compares it: lower case under
+    // `RouteCaseInsensitiveAscii`, as written otherwise.
+    key: Str
+    // The literal children, in the order they were inserted.
+    literals: [RouteNode]
+    // The parameter child, when there is one.
+    param: ?RouteNode
+    // The catch-all child, when there is one.
+    catch_all: ?RouteNode
+    // The route that ends at this node, as an index into the tree's
+    // routes, or -1.
+    route: Int
+    // The pattern of the first route that passed through this node, as
+    // written, for a conflict message.
+    owner: Str
 
-// Why an insert was refused.
+// One inserted route.
+struct RouteEntry
+    id: Int
+    pattern: routepat.RoutePattern
+    methods: routepat.RouteMethodSet
+
+// RouteTree is a route table.
+//
+// Read it through the functions below.  `root` and `routes` are the
+// tree itself, and their shape may change between releases.
+pub struct RouteTree
+    // How many routes the tree holds.
+    route_count: Int
+    // How many nodes the tree holds, the root included.  Routes that
+    // share leading segments share nodes, so a table of forty routes
+    // has far fewer than forty times its average depth.
+    node_count: Int
+    // The deepest route, in segments.  A match visits at most this many
+    // nodes on its way down.
+    depth: Int
+    // The policy every match and every link against this tree uses.
+    policy: routepat.RoutePolicy
+    root: RouteNode
+    routes: [RouteEntry]
+
+// RouteConflictKind is why an insert was refused.
 pub enum RouteConflictKind
     // The same canonical pattern is already in the tree.
     RouteConflictDuplicate
-    // Two catch-alls would be reachable at one node.
+    // Two catch-alls would be at one node: the same canonical pattern
+    // twice, ending in a catch-all.
     RouteConflictCatchAll
-    // A catch-all and a parameter would both match at one node.
+    // A catch-all and a parameter would be at one node.
     RouteConflictWildParam
-    // A parameter at this depth is already bound under another name by
-    // another route.
+    // The node already binds a parameter under another name.
     RouteConflictParamName
-    // The pattern itself does not parse.  `reason` carries
-    // `routepat`'s own refusal.
+    // The pattern does not parse.  `reason` carries the refusal.
     RouteConflictBadPattern
 
-// A refused insert, with both spellings and a path that shows why.
+// RouteConflict is a refused insert, with both spellings and a path
+// that shows the conflict.
 pub struct RouteConflict
     kind: RouteConflictKind
-    // The pattern already in the tree, exactly as it was written when
-    // it went in.
+    // The pattern already in the tree, as it was written.  Empty for
+    // `RouteConflictBadPattern`.
     existing: Str
-    // The pattern being inserted, exactly as the caller wrote it.
+    // The pattern being inserted, as it was written.
     incoming: Str
-    // Which segment they disagree at, counting from zero.
+    // The segment the two meet at, counting from zero.
     at_segment: Int
-    // A path both patterns would match.
-    //
-    // The field that makes the message useful rather than only correct.
-    // "These two conflict" is an assertion; "both of these match
-    // `/files/report.pdf`" is a demonstration, and a caller who
-    // disagrees with the refusal can paste it into a test.  Empty for
-    // `RouteConflictBadPattern`, which has no such path.
+    // A path that reaches the conflict: one both patterns match, or,
+    // for `RouteConflictParamName`, where no path matches both, one
+    // that reaches the segment they disagree at.  Empty for
+    // `RouteConflictBadPattern`.
     example: Str
-    // The pattern error, for `RouteConflictBadPattern`.
+    // The pattern's own refusal, for `RouteConflictBadPattern`.
     reason: ?routepat.RoutePatternError
 
-// The standard `Error` implementation, so a refused insert is reported
-// by anything that reports errors.
-impl Error for RouteConflict
-    // The one-line report: both patterns, the segment they meet at, and
-    // the path that reaches both.
-    fn message(self) -> Str
-        todo("router-nv.routetree.RouteConflict.message")
-
-// An empty tree under a policy.
+// RouteConflict is an `Error`, so a refused insert is reported by
+// anything that reports errors.
 //
 // ```novo
 // use routepat
@@ -136,84 +125,475 @@ impl Error for RouteConflict
 //
 // fn main() [io]
 //     let t = routetree.tree(routepat.strict_policy())
-//     println(string_of_int(routetree.route_count(t)))
+//     match routetree.insert(t, "users", routepat.methods_any(), 1)
+//         Ok(_)  => println("inserted")
+//         Err(c) => println(c.message())
+// ```
+impl Error for RouteConflict
+    // One line: both patterns, the segment they meet at, and the path
+    // that shows it.
+    fn message(self) -> Str
+        match self.reason
+            Some(e) => "\"${self.incoming}\" is not a pattern: ${e.message()}"
+            None    => "\"${self.incoming}\" conflicts with \"${self.existing}\" at segment ${self.at_segment}: ${conflict_words(self.kind)} (see ${self.example})"
+
+// What a conflict between two patterns means, in words.  A pattern
+// that does not parse carries its own reason instead.
+fn conflict_words(kind: RouteConflictKind) -> Str
+    match kind
+        RouteConflictDuplicate => "they match the same paths"
+        RouteConflictCatchAll  => "two catch-alls at one position"
+        RouteConflictWildParam => "a catch-all and a parameter at one position"
+        _                      => "one position bound under two names"
+
+// A new node with no children and no route.
+fn node(kind: routepat.RouteSegKind, text: Str, key: Str, owner: Str) -> RouteNode
+    RouteNode { kind: kind,
+        text: text,
+        key: key,
+        literals: [],
+        param: None,
+        catch_all: None,
+        route: -1,
+        owner: owner }
+
+// tree is an empty tree under a policy.
+//
+// ```novo
+// use routepat
+// use routetree
+//
+// fn main() [io]
+//     let t = routetree.tree(routepat.strict_policy())
+//     println("${routetree.route_count(t)}")   // 0
 // ```
 pub fn tree(policy: routepat.RoutePolicy) -> RouteTree []
-    todo("router-nv.routetree.tree")
+    RouteTree {
+        route_count: 0, node_count: 1, depth: 0, policy: policy,
+        root: node(RouteSegLiteral, "", "", ""), routes: [] }
 
-// Insert a route, or refuse it.
+// insert inserts a route, or refuses it.
 //
-// `id` is the caller's own name for the route — an index into their
-// handler table, a constant, whatever they dispatch on.  This package
-// never calls a handler and does not hold one: a route table that held
-// function values could not be a `core` value at all, because a handler
-// that does anything carries the effects of doing it and the table
-// would carry them too.  The standard library's `HttpRoute` holds
-// `fn(HttpRequest) -> HttpResponse [io, fs, net, mutate]`, which is
-// precisely why its router is `host` and this one is not.
+// `id` is the caller's name for the route, such as an index into its
+// own table of handlers; the tree holds no handler.  The same pattern,
+// spelt the same way, inserted again with the same id merges the two
+// method sets.  Several patterns may share an id; `pattern_of` and
+// `routelink.path_for` use the first.
 //
-// Inserting a pattern already present with a DIFFERENT method set
-// merges the two sets rather than refusing; inserting one whose method
-// set overlaps is still a merge, because a route is a path and the
-// methods are what it answers for.
+// ```novo
+// use routepat
+// use routetree
+//
+// fn main() [io]
+//     let t = routetree.tree(routepat.strict_policy())
+//     match routetree.insert(t, "/users/:id", routepat.methods_of([RouteGet]), 7)
+//         Ok(t2) => println("${routetree.route_count(t2)} route")   // 1 route
+//         Err(c) => println(c.message())
+// ```
 pub fn insert(t: RouteTree, pattern: Str, methods: routepat.RouteMethodSet,
               id: Int) -> Result<RouteTree, RouteConflict> []
-    todo("router-nv.routetree.insert")
+    match routepat.parse_pattern(pattern)
+        Ok(p)  => insert_parsed(t, p, methods, id)
+        Err(e) => Err(RouteConflict { kind: RouteConflictBadPattern,
+            existing: "",
+            incoming: pattern,
+            at_segment: 0,
+            example: "",
+            reason: Some(e) })
 
-// Insert an already-parsed pattern.
+// A conflict between an incoming pattern and one already in the tree.
+fn conflict(kind: RouteConflictKind, existing: Str, p: routepat.RoutePattern,
+            at: Int) -> RouteConflict
+    RouteConflict {
+        kind: kind, existing: existing, incoming: p.source,
+        at_segment: at, example: example_path(p, kind, at), reason: None }
+
+// A path the incoming pattern matches, with `x` for each parameter and
+// for a catch-all, and each literal as itself.  For a parameter name
+// conflict it stops after segment `at`, where the two patterns part.
+fn example_path(p: routepat.RoutePattern, kind: RouteConflictKind, at: Int) -> Str
+    var parts: [Str] = []
+    var n = list.len(p.segments)
+    if kind == RouteConflictParamName
+        n = at + 1
+    for i in 0..n
+        match p.segments[i].kind
+            RouteSegLiteral =>
+                parts = list.push(parts, routepat.segment_text(p, i))
+            _               =>
+                parts = list.push(parts, "x")
+    if n == 0
+        return "/"
+    "/" + str.join(parts, "/")
+
+// The key a literal is compared by under a policy.
+fn literal_key(text: Str, policy: routepat.RoutePolicy) -> Str
+    match policy.case_rule
+        RouteCaseSensitive        => text
+        RouteCaseInsensitiveAscii => routepat.fold_str(text)
+
+// The index of the literal child of a node whose key is `key`, or -1.
+fn literal_child(n: RouteNode, key: Str) -> Int
+    for c in 0..list.len(n.literals)
+        if n.literals[c].key == key
+            return c
+    -1
+
+// The route in a tree whose pattern has this canonical spelling, or -1.
+fn same_canonical(t: RouteTree, p: routepat.RoutePattern) -> Int
+    let want = routepat.canonical(p, t.policy)
+    for i in 0..list.len(t.routes)
+        if routepat.canonical(t.routes[i].pattern, t.policy) == want
+            return i
+    -1
+
+// The first segment at which two patterns are spelt differently, or the
+// last segment when they are spelt alike.
+fn first_difference(a: routepat.RoutePattern, b: routepat.RoutePattern) -> Int
+    let n = list.len(b.segments)
+    for i in 0..n
+        if i >= list.len(a.segments) or routepat.segment_text(a, i) != routepat.segment_text(b, i)
+            return i
+    if n == 0
+        return 0
+    n - 1
+
+// insert_parsed inserts a pattern that is already parsed, or refuses
+// it.
 //
-// The form a caller building a table from another table uses — an
-// OpenAPI document, a configuration file — where the pattern has
-// already been parsed once and parsing it again would be the only cost.
+// For a caller building a table out of another one, such as an OpenAPI
+// document, where each pattern has been parsed once already.
+//
+// ```novo
+// use routepat
+// use routetree
+//
+// fn main() [io]
+//     match routepat.parse_pattern("/healthz")
+//         Ok(p)  =>
+//             match routetree.insert_parsed(routetree.tree(routepat.strict_policy()), p, routepat.methods_any(), 1)
+//                 Ok(t)  => println("${routetree.route_count(t)}")   // 1
+//                 Err(c) => println(c.message())
+//         Err(e) => println(e.message())
+// ```
 pub fn insert_parsed(t: RouteTree, p: routepat.RoutePattern, methods: routepat.RouteMethodSet,
                      id: Int) -> Result<RouteTree, RouteConflict> []
-    todo("router-nv.routetree.insert_parsed")
+    let same = same_canonical(t, p)
+    if same >= 0
+        let old = t.routes[same]
+        if old.id == id and old.pattern.source == p.source
+            return Ok(merged(t, same, methods))
+        var kind = RouteConflictDuplicate
+        if routepat.pattern_has_catch_all(p)
+            kind = RouteConflictCatchAll
+        return Err(conflict(kind, old.pattern.source, p, first_difference(old.pattern, p)))
+    let n = walked_segments(p, t.policy)
+    let index = list.len(t.routes)
+    let root = insert_below(t.root, p, n, 0, index, t.policy)!
+    var depth = t.depth
+    if n > depth
+        depth = n
+    let routes = list.concat(t.routes, [RouteEntry { id: id, pattern: p, methods: methods }])
+    Ok(RouteTree { route_count: t.route_count + 1,
+        node_count: count_nodes(root),
+        depth: depth,
+        policy: t.policy,
+        root: root,
+        routes: routes })
 
-// How many routes the tree holds.
+// The node `n` with the pattern's segments from `i` on inserted below
+// it, ending in route `index`, or the conflict that prevents it.  Only
+// the nodes on the pattern's path are new.
+fn insert_below(n: RouteNode, p: routepat.RoutePattern, count: Int, i: Int, index: Int,
+                policy: routepat.RoutePolicy) -> Result<RouteNode, RouteConflict>
+    if i == count
+        return Ok(with_route(n, index))
+    let text = routepat.segment_text(p, i)
+    match p.segments[i].kind
+        RouteSegLiteral  =>
+            let key = literal_key(text, policy)
+            let c = literal_child(n, key)
+            if c < 0
+                let child = insert_below(node(RouteSegLiteral, text, key, p.source), p, count, i + 1, index, policy)!
+                return Ok(with_literals(n, list.concat(n.literals, [child])))
+            let child = insert_below(n.literals[c], p, count, i + 1, index, policy)!
+            Ok(with_literals(n, replaced(n.literals, c, child)))
+        RouteSegParam    =>
+            if let Some(rest) = n.catch_all
+                return Err(conflict(RouteConflictWildParam, rest.owner, p, i))
+            match n.param
+                Some(old) =>
+                    if old.text != text
+                        return Err(conflict(RouteConflictParamName, old.owner, p, i))
+                    let child = insert_below(old, p, count, i + 1, index, policy)!
+                    Ok(with_param(n, child))
+                None      =>
+                    let child = insert_below(node(RouteSegParam, text, "", p.source), p, count, i + 1, index, policy)!
+                    Ok(with_param(n, child))
+        RouteSegCatchAll =>
+            // A second catch-all at this node would have the canonical
+            // spelling of the first, and `insert_parsed` has refused it.
+            if let Some(old) = n.param
+                return Err(conflict(RouteConflictWildParam, old.owner, p, i))
+            let child = insert_below(node(RouteSegCatchAll, text, "", p.source), p, count, i + 1, index, policy)!
+            Ok(with_catch_all(n, child))
+
+// A list with the element at `at` replaced.
+fn replaced(xs: [RouteNode], at: Int, x: RouteNode) -> [RouteNode]
+    var out: [RouteNode] = []
+    for k in 0..list.len(xs)
+        if k == at
+            out = list.push(out, x)
+        else
+            out = list.push(out, xs[k])
+    out
+
+// How many nodes are at and below `n`.
+fn count_nodes(n: RouteNode) -> Int
+    var total = 1
+    for c in n.literals
+        total = total + count_nodes(c)
+    if let Some(pn) = n.param
+        total = total + count_nodes(pn)
+    if let Some(cn) = n.catch_all
+        total = total + count_nodes(cn)
+    total
+
+// How many of a pattern's segments the tree holds.  Under
+// `RouteTrailingIgnore` the empty last segment of a trailing slash is
+// left out, because matching drops a path's trailing slash too.
+fn walked_segments(p: routepat.RoutePattern, policy: routepat.RoutePolicy) -> Int
+    let n = list.len(p.segments)
+    if policy.trailing == RouteTrailingIgnore and routepat.ends_in_slash(p)
+        return n - 1
+    n
+
+// The index of the route with this id and this pattern, or -1.
+fn route_with(t: RouteTree, id: Int, source: Str) -> Int
+    for i in 0..list.len(t.routes)
+        if t.routes[i].id == id and t.routes[i].pattern.source == source
+            return i
+    -1
+
+// A tree whose route at `index` answers the methods of both sets.
+fn merged(t: RouteTree, index: Int, methods: routepat.RouteMethodSet) -> RouteTree
+    var routes: [RouteEntry] = []
+    for k in 0..list.len(t.routes)
+        let r = t.routes[k]
+        if k == index
+            routes = list.push(routes, RouteEntry { id: r.id,
+                pattern: r.pattern,
+                methods: routepat.methods_union(r.methods, methods) })
+        else
+            routes = list.push(routes, r)
+    RouteTree { route_count: t.route_count,
+        node_count: t.node_count,
+        depth: t.depth,
+        policy: t.policy,
+        root: t.root,
+        routes: routes }
+
+// A node with new literal children.
+fn with_literals(n: RouteNode, literals: [RouteNode]) -> RouteNode
+    RouteNode { kind: n.kind,
+        text: n.text,
+        key: n.key,
+        literals: literals,
+        param: n.param,
+        catch_all: n.catch_all,
+        route: n.route,
+        owner: n.owner }
+
+// A node with a new parameter child.
+fn with_param(n: RouteNode, child: RouteNode) -> RouteNode
+    RouteNode { kind: n.kind,
+        text: n.text,
+        key: n.key,
+        literals: n.literals,
+        param: Some(child),
+        catch_all: n.catch_all,
+        route: n.route,
+        owner: n.owner }
+
+// A node with a new catch-all child.
+fn with_catch_all(n: RouteNode, child: RouteNode) -> RouteNode
+    RouteNode { kind: n.kind,
+        text: n.text,
+        key: n.key,
+        literals: n.literals,
+        param: n.param,
+        catch_all: Some(child),
+        route: n.route,
+        owner: n.owner }
+
+// A node where a route ends.
+fn with_route(n: RouteNode, route: Int) -> RouteNode
+    RouteNode { kind: n.kind,
+        text: n.text,
+        key: n.key,
+        literals: n.literals,
+        param: n.param,
+        catch_all: n.catch_all,
+        route: route,
+        owner: n.owner }
+
+// route_count is how many routes the tree holds.
+//
+// ```novo
+// use routepat
+// use routetree
+//
+// fn main() [io]
+//     println("${routetree.route_count(routetree.tree(routepat.web_policy()))}")   // 0
+// ```
 pub fn route_count(t: RouteTree) -> Int []
-    todo("router-nv.routetree.route_count")
+    t.route_count
 
-// How many nodes the tree holds.
+// node_count is how many nodes the tree holds, the root included.
+//
+// ```novo
+// use routepat
+// use routetree
+//
+// fn main() [io]
+//     println("${routetree.node_count(routetree.tree(routepat.web_policy()))}")   // 1
+// ```
 pub fn node_count(t: RouteTree) -> Int []
-    todo("router-nv.routetree.node_count")
+    t.node_count
 
-// The tree's policy.
+// policy is the tree's policy.
+//
+// ```novo
+// use routepat
+// use routetree
+//
+// fn main() [io]
+//     println("${routetree.policy(routetree.tree(routepat.web_policy())).merge_slashes}")   // false
+// ```
 pub fn policy(t: RouteTree) -> routepat.RoutePolicy []
-    todo("router-nv.routetree.policy")
+    t.policy
 
-// Every route id in the tree, in insertion order.
+// route_ids is every route's id, in the order the routes were inserted.
+//
+// ```novo
+// use routepat
+// use routetree
+//
+// fn main() [io]
+//     println("${list.len(routetree.route_ids(routetree.tree(routepat.web_policy())))}")   // 0
+// ```
 pub fn route_ids(t: RouteTree) -> [Int] []
-    todo("router-nv.routetree.route_ids")
+    list.map(t.routes, r => r.id)
 
-// The pattern a route id was registered with, as written.
+// The index of the first route with an id, or -1.
+fn route_index(t: RouteTree, id: Int) -> Int
+    for i in 0..list.len(t.routes)
+        if t.routes[i].id == id
+            return i
+    -1
+
+// pattern_of is the pattern a route id was inserted with, as written,
+// or `None`.
+//
+// ```novo
+// use routepat
+// use routetree
+//
+// fn main() [io]
+//     println(routetree.pattern_of(routetree.tree(routepat.web_policy()), 1) ?? "no such route")
+// ```
 pub fn pattern_of(t: RouteTree, id: Int) -> ?Str []
-    todo("router-nv.routetree.pattern_of")
+    let i = route_index(t, id)
+    if i < 0
+        return None
+    Some(t.routes[i].pattern.source)
 
-// The methods a route id answers for.
+// methods_of is the methods a route id answers for, or the empty set
+// for an id the tree does not hold.
+//
+// ```novo
+// use routepat
+// use routetree
+//
+// fn main() [io]
+//     let t = routetree.tree(routepat.web_policy())
+//     println("${routepat.methods_empty(routetree.methods_of(t, 1))}")   // true
+// ```
 pub fn methods_of(t: RouteTree, id: Int) -> routepat.RouteMethodSet []
-    todo("router-nv.routetree.methods_of")
+    let i = route_index(t, id)
+    if i < 0
+        return routepat.methods_none()
+    t.routes[i].methods
 
-// The parsed pattern behind a route id.
+// parsed_of is the parsed pattern behind a route id, or `None`.
 //
-// What `routelink.path_for` walks, and what a documentation generator
-// reads to list a route's parameters.
+// ```novo
+// use routepat
+// use routetree
+//
+// fn main() [io]
+//     match routetree.parsed_of(routetree.tree(routepat.web_policy()), 1)
+//         Some(p) => println(p.source)
+//         None    => println("no such route")
+// ```
 pub fn parsed_of(t: RouteTree, id: Int) -> ?routepat.RoutePattern []
-    todo("router-nv.routetree.parsed_of")
+    let i = route_index(t, id)
+    if i < 0
+        return None
+    Some(t.routes[i].pattern)
 
-// The table as a reader sees it, one route per line, in walk order.
+// describe is the table as text, one route per line, in the order a
+// match tries them: at each node the literals in insertion order, then
+// the parameter, then the catch-all.
 //
-// A router you cannot print is a router you debug by guessing — the
-// standard library's `router_describe` makes the same argument, and
-// this is the same function over a tree.  The order is the order the
-// walk visits, so a reader can see which route a path will reach
-// without running one.
+// Each line is the pattern, the `Allow` header of its methods in
+// brackets, and its id.
+//
+// ```novo
+// use routepat
+// use routetree
+//
+// fn main() [io]
+//     match routetree.insert(routetree.tree(routepat.strict_policy()), "/healthz", routepat.methods_of([RouteGet]), 1)
+//         Ok(t)  => println(routetree.describe(t))   // /healthz [GET] -> 1
+//         Err(c) => println(c.message())
+// ```
 pub fn describe(t: RouteTree) -> Str []
-    todo("router-nv.routetree.describe")
+    str.join(describe_from(t, t.root), "\n")
 
-// Whether a pattern could be inserted without a conflict.
+// The lines for the routes at and below a node.
+fn describe_from(t: RouteTree, n: RouteNode) -> [Str]
+    var lines: [Str] = []
+    if n.route >= 0
+        let r = t.routes[n.route]
+        lines = list.push(lines, "${r.pattern.source} [${routepat.allow_header(r.methods)}] -> ${r.id}")
+    for c in n.literals
+        lines = list.concat(lines, describe_from(t, c))
+    if let Some(pn) = n.param
+        lines = list.concat(lines, describe_from(t, pn))
+    if let Some(cn) = n.catch_all
+        lines = list.concat(lines, describe_from(t, cn))
+    lines
+
+// would_conflict is the refusal `insert` would answer for a pattern, or
+// `None` when it would go in.
 //
-// The question `insert` answers destructively.  Worth having on its own
-// for a tool that checks a configuration file before applying it, and
-// for a test that asserts two patterns DO conflict.
+// The pattern is inserted with no methods and an id no route has, so a
+// pattern already in the tree answers `RouteConflictDuplicate`.
+//
+// ```novo
+// use routepat
+// use routetree
+//
+// fn main() [io]
+//     let t = routetree.tree(routepat.strict_policy())
+//     println("${routetree.would_conflict(t, "/a") == None}")   // true
+// ```
 pub fn would_conflict(t: RouteTree, pattern: Str) -> ?RouteConflict []
-    todo("router-nv.routetree.would_conflict")
+    var fresh = -1
+    for r in t.routes
+        if r.id <= fresh
+            fresh = r.id - 1
+    match insert(t, pattern, routepat.methods_none(), fresh)
+        Ok(_)  => None
+        Err(c) => Some(c)
