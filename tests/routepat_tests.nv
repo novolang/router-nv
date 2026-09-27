@@ -1,19 +1,13 @@
 // routepat_tests.nv — the pattern parser, the policies and the method
 // set.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: router-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
-// THE REFUSALS ARE THE SUITE.  A pattern parser that accepts everything
-// has nothing to test; what makes this one worth writing is the six
-// patterns it refuses, each of which is a mistake somebody has shipped.
-// matchit's own suite refuses the same set, and werkzeug's rules
-// (`/<int:id>` converters aside) produce the same answers for the
-// spellings the two share.
+// The six refused patterns are the ones matchit's suite refuses, and
+// Werkzeug's rules give the same answers for the spellings the two
+// share, its converters aside.
 
 use std.test
 use std.list
+use std.str
 use routepat
 use routestep
 
@@ -263,3 +257,113 @@ fn test_the_case_rule_is_ascii_and_the_reason_is_a_security_one() [io]
     test.case("an escape is recognised and never decoded")
     test.assert(routestep.byte_is_escape(37))
     test.assert(routestep.byte_is_escape(97) == false)
+
+@test
+fn test_every_pattern_refusal_says_where_it_is() [io]
+    test.case("the messages")
+    test.assert_eq_str(RoutePatternNoLeadingSlash(0).message(), "byte 0: a pattern begins with /")
+    test.assert_eq_str(RoutePatternEmptySegment(1).message(), "byte 1: an empty segment, two slashes in a row")
+    test.assert_eq_str(RoutePatternUnnamedParam(7).message(), "byte 7: a parameter with no name")
+    test.assert_eq_str(RoutePatternDuplicateParam(9, "id").message(),
+        "byte 9: the parameter name \"id\" is used twice")
+    test.assert_eq_str(RoutePatternCatchAllNotLast(7).message(), "byte 7: a catch-all must be the last segment")
+    test.assert_eq_str(RoutePatternBadByte(7, 63).message(), "byte 7: byte 63 may not appear in a path")
+
+@test
+fn test_a_pattern_may_end_in_a_slash_and_the_root_has_no_segments() [io]
+    test.case("a trailing slash is an empty last literal")
+    let p = routepat.parse_pattern("/users/")!
+    test.assert(list.len(p.segments) == 2)
+    test.assert(routepat.segment_text(p, 1) == "")
+    test.assert(routepat.canonical(p, routepat.strict_policy()) == "/users/")
+
+    test.case("and the ignoring policy drops it from the canonical spelling")
+    let ignoring = RoutePolicy { trailing: RouteTrailingIgnore,
+        case_rule: RouteCaseSensitive,
+        decode_params: false,
+        merge_slashes: false }
+    test.assert(routepat.canonical(p, ignoring) == "/users")
+
+    test.case("the root")
+    let root = routepat.parse_pattern("/")!
+    test.assert(not routepat.pattern_has_catch_all(root))
+    test.assert(routepat.canonical(root, routepat.strict_policy()) == "/")
+    test.assert(routepat.segment_text(root, 0) == "")
+
+    test.case("a `:` inside a segment is part of a literal")
+    let odd = routepat.parse_pattern("/a:b/c*")!
+    test.assert(list.len(routepat.pattern_params(odd)) == 0)
+
+    test.case("under the ASCII case rule the canonical literals are lower case")
+    let folding = RoutePolicy { trailing: RouteTrailingStrict,
+        case_rule: RouteCaseInsensitiveAscii,
+        decode_params: false,
+        merge_slashes: false }
+    test.assert(routepat.canonical(routepat.parse_pattern("/Users/:ID")!, folding) == "/users/:")
+
+@test
+fn test_a_method_set_holds_each_method_once() [io]
+    test.case("adding a method twice")
+    let twice = routepat.with_method(routepat.methods_of([RouteGet]), RouteGet)
+    test.assert(routepat.allow_header(twice) == "GET")
+
+    test.case("a registered name goes in as the method")
+    let named = routepat.with_method_name(routepat.methods_none(), "DELETE")
+    test.assert(routepat.has_method(named, RouteDelete))
+
+    test.case("an extension name added twice")
+    let dav = routepat.with_method_name(routepat.with_method_name(routepat.methods_none(), "MKCOL"), "MKCOL")
+    test.assert(routepat.allow_header(dav) == "MKCOL")
+
+    test.case("a union keeps each extension name once")
+    let u = routepat.methods_union(dav, routepat.with_method_name(routepat.methods_none(), "MKCOL"))
+    test.assert(routepat.allow_header(u) == "MKCOL")
+
+    test.case("every method is in the wildcard set, and it lists the nine")
+    let any = routepat.methods_any()
+    test.assert(routepat.has_method(any, RouteTrace))
+    test.assert(routepat.allow_header(any) == "GET, HEAD, POST, PUT, DELETE, CONNECT, OPTIONS, TRACE, PATCH")
+
+    test.case("every method's name")
+    let names = list.map([RouteGet,
+        RouteHead,
+        RoutePost,
+        RoutePut,
+        RouteDelete,
+        RouteConnect,
+        RouteOptions,
+        RouteTrace,
+        RoutePatch],
+    m => routepat.method_name(m))
+    test.assert(str.join(names, " ") == "GET HEAD POST PUT DELETE CONNECT OPTIONS TRACE PATCH")
+
+@test
+fn test_the_scanner_counts_a_last_segment_at_the_end_and_takes_the_rest() [io]
+    test.case("a path that does not end in a slash closes its last segment at the end")
+    var s = routestep.scan()
+    for b in [47, 97, 47, 98, 99]
+        s = routestep.scan_byte(s, b)
+    test.assert(routestep.scan_segment_len(s) == 2)
+    let ended = routestep.scan_end(s)
+    test.assert(routestep.scan_segments(ended) == 2)
+    test.assert(not routestep.scan_trailing_delimiter(ended))
+
+    test.case("a relative path")
+    test.assert(not routestep.scan_absolute(routestep.scan_byte(routestep.scan(), 97)))
+
+    test.case("after take-the-rest, the end closes nothing")
+    var r = routestep.scan_take_rest(routestep.scan_byte(routestep.scan(), 47))
+    r = routestep.scan_byte(routestep.scan_byte(r, 97), 47)
+    test.assert(routestep.scan_segments(routestep.scan_end(r)) == 0)
+    test.assert(routestep.scan_segment_start(r) == 1)
+
+    test.case("a delete byte is not a path byte, and bytes from 0x80 up are")
+    test.assert(not routestep.byte_in_path(127))
+    test.assert(routestep.byte_in_path(0xC3))
+
+@test
+fn test_a_union_keeps_the_extension_names_of_both_sets() [io]
+    test.case("MKCOL and LOCK")
+    let a = routepat.with_method_name(routepat.methods_none(), "MKCOL")
+    let b = routepat.with_method_name(routepat.methods_of([RouteGet]), "LOCK")
+    test.assert(routepat.allow_header(routepat.methods_union(a, b)) == "GET, MKCOL, LOCK")

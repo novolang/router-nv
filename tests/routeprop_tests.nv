@@ -1,0 +1,238 @@
+// tests/routeprop_tests.nv — the README's matching rules as properties
+// over generated tables.
+//
+// A seeded generator builds tables of up to forty patterns from a small
+// vocabulary of literal words, parameters and catch-alls, inserts them
+// in order, and keeps the ones the tree accepts.  Every property below
+// is a rule the README states, checked against every accepted route:
+//
+// - a path built by `routelink.path_for` reaches the route it was built
+//   from, and each parameter binds the value it was built with;
+// - the accepted routes, inserted in the opposite order, are all
+//   accepted and answer the same;
+// - a method in the route's set is found, and one outside it is a 405
+//   whose `Allow` is the set;
+// - `%2F` in a value does not separate segments;
+// - under the ASCII case rule a literal matches in any letter case;
+// - a trailing slash is a miss under the strict policy, and a redirect
+//   under the web policy when no other route takes it;
+// - the same pattern with its parameters renamed is refused.
+//
+// Parameter values are digits and literals are letters, so a value
+// never spells a literal and the route a path reaches is determined.
+
+use std.test
+use std.str
+use routepat
+use routetree
+use routematch
+use routelink
+
+// The next number of a linear congruential generator.
+fn next(seed: Int) -> Int
+    (seed * 1103515245 + 12345) % 2147483648
+
+// A generated route: its pattern, its id and its methods.
+struct GenRoute
+    pattern: Str
+    id: Int
+    methods: [RouteMethod]
+
+// The literal words patterns are made of.
+fn words() -> [Str]
+    ["users", "posts", "files", "api", "v1", "me", "static", "a"]
+
+// The methods a route may accept.
+fn verbs() -> [RouteMethod]
+    [RouteGet, RoutePost, RoutePut, RouteDelete, RoutePatch]
+
+// `count` generated routes from `seed`, with ids from 1.
+fn generate(seed: Int, count: Int) -> [GenRoute]
+    var s = seed
+    var out: [GenRoute] = []
+    for id in 1..count + 1
+        s = next(s)
+        let depth = 1 + s % 3
+        var parts: [Str] = []
+        for d in 0..depth
+            s = next(s)
+            let roll = s % 10
+            if roll < 6
+                parts = list.push(parts, words()[s / 10 % 8])
+            else
+                if roll < 9 or d < depth - 1
+                    parts = list.push(parts, ":p${d}")
+                else
+                    parts = list.push(parts, "*rest")
+        s = next(s)
+        var ms: [RouteMethod] = []
+        for v in 0..5
+            if s / (v + 1) % 2 == 1
+                ms = list.push(ms, verbs()[v])
+        if list.len(ms) == 0
+            ms = [RouteGet]
+        out = list.push(out, GenRoute { pattern: "/" + str.join(parts, "/"), id: id, methods: ms })
+    out
+
+// The routes a tree accepted, and the tree.
+struct GenTable
+    tree: routetree.RouteTree
+    kept: [GenRoute]
+
+// Inserts routes in the order given and keeps the accepted ones.
+fn build(policy: RoutePolicy, routes: [GenRoute]) -> GenTable
+    var t = routetree.tree(policy)
+    var kept: [GenRoute] = []
+    for r in routes
+        match routetree.insert(t, r.pattern, routepat.methods_of(r.methods), r.id)
+            Ok(next_tree) =>
+                t = next_tree
+                kept = list.push(kept, r)
+            Err(_)        => ()
+    GenTable { tree: t, kept: kept }
+
+// The arguments that fill a route's parameters: `7`, `8`, … for each
+// parameter, and `1/2` for a catch-all.
+fn args_for(p: RoutePattern) -> [RouteArg]
+    var out: [RouteArg] = []
+    var n = 7
+    for name in routepat.pattern_params(p)
+        if name == "rest"
+            out = list.push(out, RouteArg { name: name, value: "1/2" })
+        else
+            out = list.push(out, RouteArg { name: name, value: "${n}" })
+        n = n + 1
+    out
+
+// The path a generated route builds, or an empty string, which no
+// route matches, when it cannot be built.
+fn path_of(t: routetree.RouteTree, r: GenRoute) -> Str
+    let p = routetree.parsed_of(t, r.id)!
+    match routelink.path_for(t, r.id, args_for(p))
+        Ok(url) => url
+        Err(_)  => ""
+
+// Whether a path reaches the route with this id.
+fn reaches(t: routetree.RouteTree, url: Str, id: Int) -> Bool
+    match routematch.match_id(t, url)
+        Some(got) => got == id
+        None      => false
+
+// Whether a match binds a name to this text.
+fn binds(url: Str, m: RouteMatch, name: Str, want: Str) -> Bool
+    match routematch.param_str(url, m, name)
+        Some(got) => got == want
+        None      => false
+
+// The seeds the properties run over.
+fn seeds() -> [Int]
+    [1, 7, 42, 1999, 9112, 31337]
+
+@test
+fn test_a_built_path_reaches_its_route_and_binds_its_values() [io]
+    var checked = 0
+    for seed in seeds()
+        let g = build(routepat.strict_policy(), generate(seed, 40))
+        for r in g.kept
+            test.case("seed ${seed}: ${r.pattern}")
+            let url = path_of(g.tree, r)
+            test.assert(reaches(g.tree, url, r.id))
+            match routematch.match_path(g.tree, url, routepat.method_name(r.methods[0]))
+                RouteFound(m) =>
+                    let p = routetree.parsed_of(g.tree, r.id)!
+                    for a in args_for(p)
+                        test.assert(binds(url, m, a.name, a.value))
+                _             => test.fail("the route's own method is found")
+            checked = checked + 1
+    test.assert(checked > 60)
+
+@test
+fn test_insertion_order_does_not_change_an_answer() [io]
+    for seed in seeds()
+        let forward = build(routepat.strict_policy(), generate(seed, 40))
+        let backward = build(routepat.strict_policy(), list.rev(forward.kept))
+        test.case("seed ${seed}: the accepted routes are accepted in either order")
+        test.assert(list.len(forward.kept) == list.len(backward.kept))
+        for r in forward.kept
+            test.case("seed ${seed}: ${r.pattern}")
+            let url = path_of(forward.tree, r)
+            test.assert(reaches(backward.tree, url, r.id))
+
+@test
+fn test_a_method_outside_the_set_is_a_405_with_the_set_as_allow() [io]
+    for seed in seeds()
+        let g = build(routepat.strict_policy(), generate(seed, 40))
+        for r in g.kept
+            let url = path_of(g.tree, r)
+            let set = routepat.methods_of(r.methods)
+            for v in verbs()
+                test.case("seed ${seed}: ${routepat.method_name(v)} ${url}")
+                match routematch.match_path(g.tree, url, routepat.method_name(v))
+                    RouteFound(m)             =>
+                        test.assert(routepat.has_method(set, v))
+                        test.assert(m.id == r.id)
+                    RouteMethodMiss(m, allow) =>
+                        test.assert(not routepat.has_method(set, v))
+                        test.assert(allow == routepat.allow_header(set))
+                        test.assert(m.id == r.id)
+                    _                         => test.fail("the url matches its route")
+
+@test
+fn test_an_encoded_slash_stays_inside_its_segment() [io]
+    for seed in seeds()
+        let g = build(routepat.strict_policy(), generate(seed, 40))
+        for r in g.kept
+            let p = routetree.parsed_of(g.tree, r.id)!
+            let names = routepat.pattern_params(p)
+            if list.len(names) > 0 and names[0] != "rest"
+                test.case("seed ${seed}: ${r.pattern}")
+                var args: [RouteArg] = [RouteArg { name: names[0], value: "1%2F..%2F2" }]
+                for a in args_for(p)
+                    if a.name != names[0]
+                        args = list.push(args, a)
+                let url = routelink.path_for(g.tree, r.id, args)!
+                match routematch.match_path(g.tree, url, routepat.method_name(r.methods[0]))
+                    RouteFound(m) => test.assert(binds(url, m, names[0], "1%2F..%2F2"))
+                    _             => test.fail("the encoded slash is part of one segment")
+
+@test
+fn test_the_ascii_case_rule_matches_a_literal_in_any_case() [io]
+    let folding = RoutePolicy { trailing: RouteTrailingStrict,
+        case_rule: RouteCaseInsensitiveAscii,
+        decode_params: false,
+        merge_slashes: false }
+    for seed in seeds()
+        let g = build(folding, generate(seed, 40))
+        for r in g.kept
+            test.case("seed ${seed}: ${r.pattern}")
+            let shouted = str.upper(path_of(g.tree, r))
+            test.assert(reaches(g.tree, shouted, r.id))
+
+@test
+fn test_a_trailing_slash_is_a_miss_when_strict_and_a_redirect_on_the_web() [io]
+    for seed in seeds()
+        let routes = generate(seed, 40)
+        let strict = build(routepat.strict_policy(), routes)
+        let web = build(routepat.web_policy(), routes)
+        for r in strict.kept
+            let p = routetree.parsed_of(strict.tree, r.id)!
+            if not routepat.pattern_has_catch_all(p)
+                let url = path_of(strict.tree, r)
+                test.case("seed ${seed}: ${url}/")
+                test.assert(not reaches(strict.tree, url + "/", r.id))
+                if routematch.match_id(strict.tree, url + "/") == None
+                    match routematch.match_path(web.tree, url + "/", "GET")
+                        RouteRedirect(to, status) =>
+                            test.assert(to == url)
+                            test.assert(status == 308)
+                        _                         => test.fail("the web policy redirects to the spelling without the slash")
+
+@test
+fn test_a_pattern_with_its_parameters_renamed_is_refused() [io]
+    for seed in seeds()
+        let g = build(routepat.strict_policy(), generate(seed, 40))
+        for r in g.kept
+            if str.contains(r.pattern, ":") or str.contains(r.pattern, "*")
+                let renamed = str.replace(str.replace(r.pattern, ":p", ":q"), "*rest", "*tail")
+                test.case("seed ${seed}: ${renamed}")
+                test.assert(routetree.would_conflict(g.tree, renamed) != None)

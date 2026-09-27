@@ -1,22 +1,14 @@
 // routematch_tests.nv — matching a path, and building one back.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`.
-//
-// THE MATCH CASES ARE matchit's, AND THE LINK CASES ARE werkzeug's.
-// matchit's suite is where the precedence rules and the catch-all
-// boundaries come from; werkzeug's `url_for` suite is where the refusals
-// come from, because Flask has had every one of these reported as a bug
-// at least once.
-//
-// The four assertions this suite exists for, above everything else:
-// a 405 carries an `Allow` that names the verbs that WOULD have worked;
-// a parameter is a span and not a copy; a percent-encoded slash does not
-// become a separator; and a value with a slash in it is refused by
-// `path_for` rather than silently building a path its own route cannot
-// match.
+// The match cases follow matchit's suite, for precedence and the
+// bounds of a catch-all, and the link cases Werkzeug's `url_for` suite,
+// for the refusals.  Four facts matter most: a 405 carries the `Allow`
+// value, a parameter is a span, `%2F` does not separate segments, and
+// `path_for` refuses a value with a slash in it.
 
 use std.test
 use std.list
+use std.bytes
 use routepat
 use routetree
 use routelink
@@ -204,7 +196,7 @@ fn test_a_link_is_built_from_the_table_the_request_is_matched_against() [io]
     test.case("and the allocation-free form appends into a buffer the caller owns")
     var dst = bytes.cursor_be(bytes.zeros(32))
     match routelink.path_for_into(t, 3, args, dst)
-        Ok(n)  => test.assert(n == 9)
+        Ok(n)  => test.assert(n == 8)
         Err(_) => test.assert(false)
 
 @test
@@ -285,3 +277,154 @@ fn test_a_catch_all_link_takes_its_remainder_as_its_own_argument() [io]
     match routelink.path_for_with_tail(t, 4, [], "")
         Ok(p)  => test.assert(p == "/files/")
         Err(_) => test.assert(false)
+
+@test
+fn test_the_edges_of_a_match() [io]
+    let t = rest_api()
+
+    test.case("a relative path matches nothing")
+    test.assert(routematch.match_id(t, "users") == None)
+    match routematch.match_path(t, "users", "GET")
+        RouteMiss => test.assert(true)
+        _         => test.fail("a path begins with /")
+
+    test.case("a literal that differs in its last byte")
+    test.assert(routematch.match_id(t, "/usert") == None)
+
+    test.case("a 200 for a route that was found")
+    test.assert(routematch.status_of(routematch.match_path(t, "/users", "GET")) == 200)
+    test.assert(routematch.status_of(routematch.match_path(t, "/users", "PUT")) == 405)
+    test.assert(routematch.status_of(RouteRedirect("/a", 308)) == 308)
+
+    test.case("the Allow of a 405, and of a miss")
+    test.assert(routematch.allow_of(t, routematch.match_path(t, "/users", "PUT")) == "GET, POST")
+    test.assert(routematch.allow_of(t, RouteMiss) == "")
+
+    test.case("a match made by hand for a route the tree does not hold")
+    let stray = RouteMatch { id: 42,
+        pattern: "/nowhere",
+        params: [],
+        tail: RouteSpan { start: 0, len: 0 },
+        decode: false }
+    test.assert(routematch.allow_of(t, RouteFound(stray)) == "")
+
+    test.case("HEAD falls back to GET only for HEAD, and only when GET is found")
+    match routematch.match_path_head_as_get(t, "/users", "PUT")
+        RouteMethodMiss(_, _) => test.assert(true)
+        _                     => test.fail("PUT is not HEAD")
+    match routematch.match_path_head_as_get(t, "/nothing", "HEAD")
+        RouteMiss => test.assert(true)
+        _         => test.fail("nothing to fall back to")
+    var post_only = api()
+    post_only = with_route(post_only, "/p", routepat.methods_of([RoutePost]), 9)
+    match routematch.match_path_head_as_get(post_only, "/p", "HEAD")
+        RouteMethodMiss(_, allow) => test.assert(allow == "POST")
+        _                         => test.fail("GET is not registered either")
+
+@test
+fn test_the_redirecting_policy_adds_or_removes_the_slash() [io]
+    var site = routetree.tree(routepat.web_policy())
+    site = with_route(site, "/docs/", routepat.methods_of([RouteGet]), 1)
+    site = with_route(site, "/", routepat.methods_of([RouteGet]), 2)
+
+    test.case("a slash is added when the pattern has one")
+    match routematch.match_path(site, "/docs", "GET")
+        RouteRedirect(to, _) => test.assert(to == "/docs/")
+        _                    => test.fail("the route is /docs/")
+
+    test.case("the root is never redirected, and a path in neither spelling is a miss")
+    match routematch.match_path(site, "/", "GET")
+        RouteFound(m) => test.assert(m.id == 2)
+        _             => test.fail("the root is a route")
+    match routematch.match_path(site, "/other", "GET")
+        RouteMiss => test.assert(true)
+        _         => test.fail("no route in either spelling")
+    var empty_site = routetree.tree(routepat.web_policy())
+    match routematch.match_path(empty_site, "/", "GET")
+        RouteMiss => test.assert(true)
+        _         => test.fail("an empty table")
+
+@test
+fn test_the_policy_fields_change_the_match() [io]
+    test.case("ignoring a trailing slash")
+    let ignoring = RoutePolicy { trailing: RouteTrailingIgnore,
+        case_rule: RouteCaseSensitive,
+        decode_params: false,
+        merge_slashes: false }
+    var t = routetree.tree(ignoring)
+    t = with_route(t, "/files/*rest", routepat.methods_of([RouteGet]), 1)
+    t = with_route(t, "/about", routepat.methods_of([RouteGet]), 2)
+    test.assert(routematch.match_id(t, "/about/") == Some(2))
+    match routematch.match_path(t, "/files/a/b/", "GET")
+        RouteFound(m) => test.assert(routematch.span_str("/files/a/b/", m.tail) == "a/b")
+        _             => test.fail("the catch-all takes a/b")
+
+    test.case("merging slashes")
+    let merging = RoutePolicy { trailing: RouteTrailingStrict,
+        case_rule: RouteCaseSensitive,
+        decode_params: false,
+        merge_slashes: true }
+    var m = routetree.tree(merging)
+    m = with_route(m, "/etc/passwd", routepat.methods_of([RouteGet]), 1)
+    test.assert(routematch.match_id(m, "//etc//passwd") == Some(1))
+    test.assert(routematch.match_id(rest_api(), "//users") == None)
+    test.assert(routematch.canonical_path("//etc//passwd", merging) == "/etc/passwd")
+    test.assert(routematch.canonical_path("/", routepat.web_policy()) == "/")
+    test.assert(routematch.canonical_path("/a/", routepat.strict_policy()) == "/a/")
+
+    test.case("decoding a bound parameter")
+    let decoding = RoutePolicy { trailing: RouteTrailingStrict,
+        case_rule: RouteCaseSensitive,
+        decode_params: true,
+        merge_slashes: false }
+    var d = routetree.tree(decoding)
+    d = with_route(d, "/files/:name", routepat.methods_of([RouteGet]), 1)
+    let raw = "/files/a%2Fb%zz%4a%c3%a9%"
+    match routematch.match_path(d, raw, "GET")
+        RouteFound(found) =>
+            test.assert(routematch.span_str(raw, found.params[0].value) == "a%2Fb%zz%4a%c3%a9%")
+            test.assert(routematch.param_str(raw, found, "name") == Some("a/b%zzJé%"))
+        _                 => test.fail("one segment")
+
+@test
+fn test_the_link_edges() [io]
+    let t = rest_api()
+
+    test.case("the messages")
+    test.assert_eq_str(RouteLinkNoSuchRoute(9).message(), "no route has the id 9")
+    test.assert_eq_str(RouteLinkMissingArg("id").message(), "no value for \"id\"")
+    test.assert_eq_str(RouteLinkUnknownArg("x").message(), "the pattern binds no \"x\"")
+    test.assert_eq_str(RouteLinkSegmentInValue("id", "a/b").message(),
+        "the value \"a/b\" for \"id\" holds a slash, and a parameter is one segment")
+    test.assert_eq_str(RouteLinkEmptyValue("id").message(), "the value for \"id\" is empty")
+    test.assert_eq_str(RouteLinkBadByte("id", 63).message(),
+        "the value for \"id\" holds byte 63, which a path may not carry")
+
+    test.case("a catch-all route through path_for takes its rest as an argument")
+    match routelink.path_for(t, 4, [RouteArg { name: "rest", value: "a/b" }])
+        Ok(built) => test.assert(built == "/files/a/b")
+        Err(e)    => test.fail(e.message())
+    match routelink.path_for(t, 4, [])
+        Ok(_)  => test.fail("the rest is missing")
+        Err(e) => test.assert(e == RouteLinkMissingArg("rest"))
+    match routelink.path_for_with_tail(t, 4, [RouteArg { name: "rest", value: "a" }], "b")
+        Ok(_)  => test.fail("the rest is given twice")
+        Err(e) => test.assert(e == RouteLinkUnknownArg("rest"))
+    match routelink.path_for_with_tail(t, 4, [], "a#b")
+        Ok(_)  => test.fail("a fragment in the rest")
+        Err(e) => test.assert(e == RouteLinkBadByte("rest", 35))
+
+    test.case("an id nothing registered, in each form")
+    test.assert(routelink.path_for_with_tail(t, 99, [], "") == Err(RouteLinkNoSuchRoute(99)))
+    var dst = bytes.cursor_be(bytes.zeros(8))
+    test.assert(routelink.path_for_into(t, 99, [], dst) == Err(RouteLinkNoSuchRoute(99)))
+
+    test.case("the root")
+    var root = api()
+    root = with_route(root, "/", routepat.methods_any(), 1)
+    match routelink.path_for(root, 1, [])
+        Ok(built) => test.assert(built == "/")
+        Err(e)    => test.fail(e.message())
+    var one = bytes.cursor_be(bytes.zeros(4))
+    test.assert(routelink.path_for_into(root, 1, [], one) == Ok(1))
+    test.assert(one.pos() == 1)

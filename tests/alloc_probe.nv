@@ -1,0 +1,38 @@
+// tests/alloc_probe.nv — a program that reaches every function in
+// `routestep`, so the emitted LLVM can be read for a call to the
+// allocator.
+//
+// This is not a test.  `tests/alloc_scan.sh` builds it with `--opt=0`
+// and reads the IR.  At the default optimisation level the probe
+// inlines into `novo_main`, and no function would be left to attribute
+// an allocation to.  Every function is called, because one the probe
+// never reaches is one the linker drops and the scan never sees.  The
+// answers are printed rather than checked; the suites own correctness.
+
+use routestep
+
+// Every scan function, over `/a//b/` and a catch-all's rest.
+fn walk() -> Int
+    var s = routestep.scan()
+    for b in [47, 97, 47, 47, 98, 47]
+        s = routestep.scan_byte(s, b)
+    var score = routestep.scan_segment_start(s) + routestep.scan_segment_len(s) + routestep.scan_segments(s)
+    if routestep.scan_boundary(s) and routestep.scan_empty_segment(s) and routestep.scan_absolute(s)
+        score = score + 1
+    let e = routestep.scan_end(s)
+    if routestep.scan_trailing_delimiter(e)
+        score = score + 1
+    let r = routestep.scan_take_rest(s)
+    if routestep.scan_taking_rest(r)
+        score = score + 1
+    score
+
+// The comparison arithmetic.
+fn compare() -> Int
+    var score = routestep.delimiter() + routestep.fold_ascii(65)
+    if routestep.byte_matches(65, 97, true) and routestep.byte_in_path(97) and routestep.byte_is_escape(37)
+        score = score + 1
+    score
+
+fn main() [io]
+    println("${walk() + compare()}")

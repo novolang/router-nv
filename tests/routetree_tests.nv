@@ -1,18 +1,12 @@
 // routetree_tests.nv — insertion, and the conflicts it refuses.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`.
-//
-// THE CONFLICT CASES ARE matchit's OWN.  Its `insert_conflict` suite
-// registers exactly these pairs and expects exactly these refusals, and
-// the reason to port them rather than invent cases is that each pair is
-// one somebody wrote in earnest: `/users/:id` beside `/users/:name` is
-// two people adding a route to one file, and `/files/*rest` beside
-// `/files/:name` is a static route growing a special case.
-//
-// The pair that is NOT a conflict is in the suite too, because leaving
-// it out would let an implementation pass by refusing everything.
+// The conflicting pairs are those of matchit's `insert_conflict`
+// suite.  The pair that is not a conflict, a literal beside a
+// parameter, is here too, so a tree that refused everything would
+// fail.
 
 use std.test
+use std.str
 use routepat
 use routetree
 
@@ -186,3 +180,96 @@ fn test_a_pattern_parsed_once_need_not_be_parsed_again() [io]
                         None       => test.assert(false)
                 Err(_) => test.assert(false)
         Err(_) => test.assert(false)
+
+@test
+fn test_a_conflict_message_names_both_patterns_and_a_path() [io]
+    test.case("a duplicate")
+    match routetree.insert(one("/users/:id", 1), "/users/:name", routepat.methods_any(), 2)
+        Ok(_)  => test.fail("refused")
+        Err(c) => test.assert_eq_str(c.message(),
+            "\"/users/:name\" conflicts with \"/users/:id\" at segment 1: they match the same paths (see /users/x)")
+
+    test.case("a catch-all beside a parameter")
+    match routetree.insert(one("/files/:name", 1), "/files/*rest", routepat.methods_any(), 2)
+        Ok(_)  => test.fail("refused")
+        Err(c) =>
+            test.assert(c.kind == RouteConflictWildParam)
+            test.assert_eq_str(c.message(),
+                "\"/files/*rest\" conflicts with \"/files/:name\" at segment 1: a catch-all and a parameter at one position (see /files/x)")
+
+    test.case("two catch-alls")
+    match routetree.insert(one("/s/*a", 1), "/s/*b", routepat.methods_any(), 2)
+        Ok(_)  => test.fail("refused")
+        Err(c) =>
+            test.assert(c.kind == RouteConflictCatchAll)
+            test.assert(str.contains(c.message(), "two catch-alls at one position"))
+
+    test.case("one position under two names, with a path cut where they part")
+    match routetree.insert(one("/a/:id/b", 1), "/a/:key/c", routepat.methods_any(), 2)
+        Ok(_)  => test.fail("refused")
+        Err(c) =>
+            test.assert(c.example == "/a/x")
+            test.assert(str.contains(c.message(), "one position bound under two names"))
+
+    test.case("the root twice")
+    match routetree.insert(one("/", 1), "/", routepat.methods_any(), 2)
+        Ok(_)  => test.fail("refused")
+        Err(c) =>
+            test.assert(c.at_segment == 0)
+            test.assert(c.example == "/")
+
+    test.case("a pattern that does not parse")
+    match routetree.insert(empty(), "/a//b", routepat.methods_any(), 1)
+        Ok(_)  => test.fail("refused")
+        Err(c) => test.assert_eq_str(c.message(), "\"/a//b\" is not a pattern: byte 3: an empty segment, two slashes in a row")
+
+@test
+fn test_a_tree_answers_for_routes_it_holds_and_not_for_others() [io]
+    var t = empty()
+    t = routetree.insert(t, "/a/x", routepat.methods_of([RouteGet]), 1)!
+    t = routetree.insert(t, "/b/y", routepat.methods_of([RouteGet]), 2)!
+    t = routetree.insert(t, "/a/z", routepat.methods_of([RouteGet]), 3)!
+    t = routetree.insert(t, "/b/y", routepat.methods_of([RoutePut]), 2)!
+
+    test.case("a merge leaves the other routes as they were")
+    test.assert(routepat.allow_header(routetree.methods_of(t, 2)) == "GET, PUT")
+    test.assert(routepat.allow_header(routetree.methods_of(t, 1)) == "GET")
+    test.assert(routetree.route_count(t) == 3)
+    test.assert(routetree.node_count(t) == 6)
+
+    test.case("an id the tree does not hold")
+    test.assert(routepat.methods_empty(routetree.methods_of(t, 99)))
+    test.assert(routetree.parsed_of(t, 99) == None)
+
+    test.case("the policy it was built with")
+    test.assert(routetree.policy(t).trailing == RouteTrailingStrict)
+
+    test.case("describe walks literals, then the parameter, then the catch-all")
+    var d = empty()
+    d = routetree.insert(d, "/f/*rest", routepat.methods_of([RouteGet]), 3)!
+    d = routetree.insert(d, "/u/:id", routepat.methods_of([RouteGet]), 2)!
+    d = routetree.insert(d, "/u/me", routepat.methods_of([RouteGet]), 1)!
+    test.assert_eq_str(routetree.describe(d), "/f/*rest [GET] -> 3\n/u/me [GET] -> 1\n/u/:id [GET] -> 2")
+
+    test.case("would_conflict does not reuse an id a route holds")
+    let negative = routetree.insert(empty(), "/n", routepat.methods_any(), -1)!
+    test.assert(routetree.would_conflict(negative, "/n") != None)
+
+@test
+fn test_the_policy_decides_what_a_literal_and_a_trailing_slash_are() [io]
+    test.case("under the ASCII case rule two spellings of a literal are one")
+    let folding = RoutePolicy { trailing: RouteTrailingStrict,
+        case_rule: RouteCaseInsensitiveAscii,
+        decode_params: false,
+        merge_slashes: false }
+    let t = routetree.insert(routetree.tree(folding), "/About", routepat.methods_any(), 1)!
+    test.assert(routetree.would_conflict(t, "/about") != None)
+
+    test.case("under the ignoring policy a trailing slash is not a segment")
+    let ignoring = RoutePolicy { trailing: RouteTrailingIgnore,
+        case_rule: RouteCaseSensitive,
+        decode_params: false,
+        merge_slashes: false }
+    let i = routetree.insert(routetree.tree(ignoring), "/docs/", routepat.methods_any(), 1)!
+    test.assert(routetree.node_count(i) == 2)
+    test.assert(routetree.would_conflict(i, "/docs") != None)
