@@ -5,6 +5,47 @@ All notable changes to router-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.0 — 2026-09-27
+
+The first implementation of the interface published as 0.0.1: patterns,
+the method set, the scanner, the tree with its conflicts, matching with
+its four outcomes, and links.
+
+### Added
+
+- The tree keeps one node per segment and is rebuilt only along the
+  path an insert takes, so every older tree stays as it was.  A match
+  tries literals, then the parameter, then the catch-all at each node,
+  and backtracks.
+- `RouteMatch.decode`, copied from the policy's `decode_params`: when
+  it is set, `param_str` percent-decodes the text it copies.  Matching
+  never decodes.
+- `tests/routeprop_tests.nv` checks the README's matching rules as
+  properties over seeded tables of up to forty patterns.
+- `tests/embedded_probe.nv` boots under QEMU and prints `PASS`, and
+  `tests/alloc_scan.sh` checks that no function in `routestep` calls
+  the allocator, with two negative controls.  Every line under `src/`
+  is run by the suites; `bash tests/coverage.sh` prints the number.
+
+### Changed
+
+These break code written against 0.0.x.
+
+- `RouteTree` holds the tree in two more fields, `root` and `routes`.
+  A tree is made with `routetree.tree`.
+- `RouteMatch` has a fifth field, `decode`.
+- `RouteMethodMiss`'s `Allow` value is the method set of the route the
+  path reached, not a union over every route the walk passed.
+- A pattern may end in `/`, which makes its last segment an empty
+  literal.  `RoutePatternEmptySegment` is two slashes in a row.
+- The same pattern inserted again under another id is refused.  Under
+  the same id, spelt the same way, its methods merge.  A duplicate that
+  ends in a catch-all is `RouteConflictCatchAll`.
+- `path_for` fills a catch-all from an argument named after it.
+- `routestep.byte_in_path` refuses DEL, 0x7F, beside the other control
+  characters.
+- The toolchain floor is 0.13.0.
+
 ## 0.0.2 — 2026-09-15
 
 README rewritten to the package README style guide (docs/writing-a-readme.md); no change to the interface.
