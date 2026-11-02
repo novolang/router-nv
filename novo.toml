@@ -21,6 +21,10 @@ stability   = "experimental"
 # carry where `str.split` would allocate.
 layer       = "core"
 
+# `routestep` is the half a device runs.  The other four modules hold lists
+# of segments, tree nodes and built strings, which need a heap.
+host_modules = ["routelink", "routematch", "routepat", "routetree"]
+
 category    = "web"
 
 tags        = ["router", "routing", "http", "trie", "matchit", "path", "sans-io", "no-alloc", "embedded"]

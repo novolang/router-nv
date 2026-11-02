@@ -195,7 +195,7 @@ fn test_a_link_is_built_from_the_table_the_request_is_matched_against() [io]
 
     test.case("and the allocation-free form appends into a buffer the caller owns")
     var dst = bytes.cursor_be(bytes.zeros(32))
-    match routelink.path_for_into(t, 3, args, dst)
+    match routelink.path_for_into(t, 3, args, var dst)
         Ok(n)  => test.assert(n == 8)
         Err(_) => test.assert(false)
 
@@ -417,7 +417,7 @@ fn test_the_link_edges() [io]
     test.case("an id nothing registered, in each form")
     test.assert(routelink.path_for_with_tail(t, 99, [], "") == Err(RouteLinkNoSuchRoute(99)))
     var dst = bytes.cursor_be(bytes.zeros(8))
-    test.assert(routelink.path_for_into(t, 99, [], dst) == Err(RouteLinkNoSuchRoute(99)))
+    test.assert(routelink.path_for_into(t, 99, [], var dst) == Err(RouteLinkNoSuchRoute(99)))
 
     test.case("the root")
     var root = api()
@@ -426,5 +426,5 @@ fn test_the_link_edges() [io]
         Ok(built) => test.assert(built == "/")
         Err(e)    => test.fail(e.message())
     var one = bytes.cursor_be(bytes.zeros(4))
-    test.assert(routelink.path_for_into(root, 1, [], one) == Ok(1))
+    test.assert(routelink.path_for_into(root, 1, [], var one) == Ok(1))
     test.assert(one.pos() == 1)
