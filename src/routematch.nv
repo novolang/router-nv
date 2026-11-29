@@ -273,16 +273,6 @@ pub fn param(m: RouteMatch, name: Str) -> ?routepat.RouteSpan []
             return Some(b.value)
     None
 
-// The value of a hexadecimal digit, or -1.
-fn hex_value(b: Int) -> Int
-    if b >= '0' and b <= '9'
-        return b - '0'
-    if b >= 'a' and b <= 'f'
-        return b - 'a' + 10
-    if b >= 'A' and b <= 'F'
-        return b - 'A' + 10
-    -1
-
 // A string with each `%` and two hexadecimal digits replaced by the
 // byte they spell (RFC 3986 section 2.1).  A `%` not followed by two
 // hexadecimal digits is kept as it is.
@@ -295,8 +285,8 @@ fn percent_decoded(s: Str) -> Str
             skip = skip - 1
             continue
         let b = str.byte_at_or(s, i, 0)
-        let hi = hex_value(str.byte_at_or(s, i + 1, -1))
-        let lo = hex_value(str.byte_at_or(s, i + 2, -1))
+        let hi = ascii.hex_value(str.byte_at_or(s, i + 1, -1))
+        let lo = ascii.hex_value(str.byte_at_or(s, i + 2, -1))
         if b == '%' and hi >= 0 and lo >= 0
             str.builder_append_char(sb, hi * 16 + lo)
             skip = 2

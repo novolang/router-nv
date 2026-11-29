@@ -1,6 +1,6 @@
 [package]
 name        = "router-nv"
-version     = "0.1.1"
+version     = "0.1.2"
 description = "HTTP path routing as a value: patterns parsed once into a tree of segments, a match that answers parameter SPANS into the caller's own path string, a method set per route so a miss is 405-with-Allow rather than 404, conflicts refused at insert with both spellings named, trailing-slash and case as a policy the caller picks, and a reverse `path_for` so a link is built from the same table the request is matched against."
 license     = "Apache-2.0"
 
@@ -30,7 +30,7 @@ category    = "web"
 tags        = ["router", "routing", "http", "trie", "matchit", "path", "sans-io", "no-alloc", "embedded"]
 repository  = "https://github.com/novolang/router-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.23.0"
+novo        = ">= 0.26.3"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

@@ -5,6 +5,13 @@ All notable changes to router-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.2 — 2026-11-29
+
+### Changed
+
+- The hexadecimal digits of a percent escape in `routematch` are read with `ascii.hex_value`; the private `hex_value` is gone. No signature or answer changed.
+- The toolchain floor is 0.26.3, the release that has these calls.
+
 ## 0.1.1 — 2026-11-03
 
 This release requires novo 0.23.0 or later.
